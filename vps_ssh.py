@@ -49,19 +49,32 @@ def keygen():
     return binary
 
 
-def authorized_key():
-    """Create the installation's dedicated key on demand, then emit its restricted public line."""
-    key = identity()
+def ensure_identity(key):
+    if key.exists():
+        return
     key.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if not key.exists():
+    # Closing the lock file releases the OS lock, including after a process crash.
+    with key.with_suffix(".lock").open("a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        if key.exists():
+            return
         with tempfile.TemporaryDirectory(dir=key.parent) as tmp:
             candidate = Path(tmp) / "key"
             subprocess.run([keygen(), "-q", "-t", "ed25519", "-N", "", "-C", "termux-diagnostics",
                             "-f", str(candidate)], check=True, stdin=subprocess.DEVNULL)
-            try:
-                os.link(candidate, key)
-            except FileExistsError:
-                pass  # Another local invocation published the key first.
+            candidate.replace(key)
+
+
+def authorized_key():
+    """Create the installation's dedicated key on demand, then emit its restricted public line."""
+    key = identity()
+    ensure_identity(key)
     public = subprocess.check_output([keygen(), "-y", "-P", "", "-f", str(key)], text=True,
                                      stdin=subprocess.DEVNULL).split()
     if len(public) < 2 or public[0] != "ssh-ed25519":

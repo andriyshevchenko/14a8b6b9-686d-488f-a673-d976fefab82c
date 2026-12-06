@@ -1,4 +1,5 @@
 import shutil
+from concurrent.futures import ThreadPoolExecutor
 import http.client
 import json
 import os
@@ -91,6 +92,24 @@ class VpsRequestTests(unittest.TestCase):
                 self.assertIn(option, argv)
             with self.assertRaisesRegex(ValueError, "Unknown VPS diagnostic"):
                 vps_ssh.ssh_argv("alice@box.test", "anything-else")
+
+    def test_concurrent_key_creation_without_hard_links(self):
+        def generate(argv, **kwargs):
+            time.sleep(0.05)
+            Path(argv[-1]).write_bytes(b"fixture")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            key = Path(tmp) / "diagnostics" / "id_ed25519"
+            if hasattr(os, "link"):
+                self.addCleanup(setattr, os, "link", os.link)
+                del os.link  # Simulate the Termux Python build.
+            with patch.object(vps_ssh, "keygen", return_value="ssh-keygen"), \
+                    patch.object(subprocess, "run", side_effect=generate) as keygen:
+                with ThreadPoolExecutor(max_workers=3) as workers:
+                    list(workers.map(vps_ssh.ensure_identity, [key] * 3))
+                self.assertEqual(key.read_bytes(), b"fixture")
+                vps_ssh.ensure_identity(key)
+                keygen.assert_called_once()
 
     @unittest.skipUnless(os.name == "posix" and shutil.which("ssh-keygen"), "Unix OpenSSH tools")
     def test_restricted_key_can_be_reused(self):
