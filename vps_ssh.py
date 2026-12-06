@@ -86,21 +86,33 @@ def authorized_key():
     return f'restrict,command="{option}" {public[0]} {public[1]} termux-diagnostics'
 
 
-def ssh_argv(destination, command):
+class SetupRequired(ValueError):
+    """The local SSH credentials or trust settings need attention."""
+
+
+def ssh_argv(destination, command, *, session_target=None):
     destination = target(destination)
     if command not in COMMANDS:
         raise ValueError("Unknown VPS diagnostic")
+    if destination == session_target:
+        # Only the local startup argument can authorize normal SSH credentials.
+        return ["ssh", "-T", "-a", "-x", "-S", "none", "-o", "BatchMode=yes",
+                "-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no",
+                "-o", "ClearAllForwardings=yes", "-o", "PermitLocalCommand=no",
+                "-o", "PreferredAuthentications=publickey", "-o", "ConnectTimeout=5",
+                destination, command]
     key = identity()
     if not key.is_file():
-        raise ValueError("Install the diagnostics public key on the VPS (python vps_ssh.py)")
+        raise SetupRequired("No diagnostics public key for this target. To use your existing "
+                            "SSH key, start the server locally with --vps user@host.")
     host = destination.partition("@")[2]
     known = Path.home() / ".ssh" / "known_hosts"
     if not known.is_file():
-        raise ValueError("The SSH host key is not trusted by this installation")
+        raise SetupRequired("The SSH host key is not trusted by this installation")
     found = subprocess.run([keygen(), "-F", host, "-f", str(known)], stdin=subprocess.DEVNULL,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
     if found.returncode:
-        raise ValueError("The SSH host key is not trusted by this installation")
+        raise SetupRequired("The SSH host key is not trusted by this installation")
     return ["ssh", "-F", "none", "-T", "-S", "none", "-o", "BatchMode=yes",
             "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=yes",
             "-o", "UserKnownHostsFile=~/.ssh/known_hosts", "-o", "GlobalKnownHostsFile=none",

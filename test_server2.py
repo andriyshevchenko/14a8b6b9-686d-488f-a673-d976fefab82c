@@ -71,6 +71,19 @@ class VpsRequestTests(unittest.TestCase):
                 with self.subTest(bad=bad), self.assertRaises(ValueError):
                     vps_ssh.target(bad)
 
+    def test_existing_key_is_scoped_to_exact_startup_destination(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(Path, "home", return_value=Path(tmp)):
+            dest = "owner@box.test"
+            argv = vps_ssh.ssh_argv(dest, "uname -r", session_target=dest)
+            self.assertEqual(argv[-2:], [dest, "uname -r"])
+            self.assertIn("StrictHostKeyChecking=yes", argv)
+            self.assertNotIn("-i", argv)
+            for other in ("root@box.test", "owner@other.test"):
+                with self.assertRaises(vps_ssh.SetupRequired):
+                    vps_ssh.ssh_argv(other, "uname -r", session_target=dest)
+            with self.assertRaisesRegex(ValueError, "Unknown VPS diagnostic"):
+                vps_ssh.ssh_argv(dest, "anything-else", session_target=dest)
+
     def test_no_personal_identity_fallback(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(Path, "home", return_value=Path(tmp)):
             with self.assertRaisesRegex(ValueError, "public key"):
@@ -340,6 +353,25 @@ class HttpTests(unittest.TestCase):
                 run.assert_called_once()
             del payload["target"]
             self.assertEqual(self.request("POST", route, json.dumps(payload))[0], 400)
+
+    def test_missing_vps_setup_returns_json_and_existing_session_is_default(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(Path, "home", return_value=Path(tmp)), \
+                patch.object(server, "SESSION_VPS", "owner@box.test"):
+            payload = {"mode": "vps", "target": "other.test", "cmd": "uname -r"}
+            status, data = self.request("POST", "/ask", json.dumps(payload))
+            self.assertEqual(status, 409)
+            self.assertEqual(data["code"], "vps_setup_required")
+            self.assertEqual(self.request("GET", "/health")[1]["vps_configured"], True)
+            del payload["target"]
+            with patch.object(server, "run_action", return_value={"ok": True}):
+                for route in ("/ask", "/jobs"):
+                    status, data = self.request("POST", route, json.dumps(payload))
+                    if route == "/jobs":
+                        self.assertEqual(status, 202)
+                        data = self.wait_done(data["job_id"])
+                    else:
+                        self.assertEqual(status, 200)
+                    self.assertEqual(data["target"], "owner@box.test")
 
     def test_live_menu_permission_changes(self):
         menu = android_console.Menu(server.WINDOW, lambda message: None)

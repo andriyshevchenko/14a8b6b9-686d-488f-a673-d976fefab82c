@@ -1,3 +1,4 @@
+import argparse
 import hmac
 import json
 import os
@@ -65,6 +66,7 @@ IS_ANDROID = sys.platform == "android" or hasattr(sys, "getandroidapilevel") or 
     os.name == "posix" and bool(os.environ.get("TERMUX_VERSION") or
                                 "/com.termux/" in os.environ.get("PREFIX", ""))
 )
+SESSION_VPS = None
 WINDOW = LocalWindow()
 _LOG = deque(maxlen=80)
 _LOG_LOCK = threading.Lock()
@@ -253,7 +255,9 @@ def _run_action(mode, cmd, target, timeout_seconds, stdin_data, proc_holder, lea
         return {"ok": False, "error": "Cancelled before start"}
     if mode == "vps":
         try:
-            argv = vps_ssh.ssh_argv(target, command)
+            argv = vps_ssh.ssh_argv(target, command, session_target=SESSION_VPS)
+        except vps_ssh.SetupRequired as exc:
+            return {"ok": False, "error": str(exc), "code": "vps_setup_required"}
         except (ValueError, OSError, subprocess.SubprocessError) as exc:
             return {"ok": False, "error": str(exc), "spawn_failed": True}
     else:
@@ -499,7 +503,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             "GET /health is public. Other endpoints require X-Token.\n"
             "POST /ask runs a diagnostic. POST /jobs accepts an optional timeout.\n"
             "GET /jobs lists jobs. GET or DELETE /jobs/<id> inspects or cancels one.\n"
-            "Payload fields: mode and cmd. For vps, also send target (user@host or host).\n"
+            "Payload fields: mode and cmd. For vps, supply target (user@host or host) unless the owner started with --vps.\n"
             f"Local modes: {', '.join(sorted(local_modes()))}. Local commands: {local}.\n"
             f"VPS mode: vps. VPS commands: {remote}.\n"
         )
@@ -511,7 +515,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                 {
                     "ok": True,
                     "status": "alive",
-                    "vps_configured": vps_ssh.identity().is_file(),
+                    "vps_configured": SESSION_VPS is not None or vps_ssh.identity().is_file(),
                     "yolo_active": bool(remaining()),
                 },
             )
@@ -578,7 +582,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         resolved_target = None
         if req.mode == "vps":
             try:
-                resolved_target = vps_ssh.target(req.target)
+                resolved_target = vps_ssh.target(SESSION_VPS if req.target is None else req.target)
             except ValueError as exc:
                 self.send_json(400, {"ok": False, "error": str(exc)})
                 return
@@ -606,8 +610,11 @@ class ApiHandler(BaseHTTPRequestHandler):
             COMMAND_SLOTS.release()
 
         audit(f"{req.mode}: {req.cmd.strip()} (rc={result.get('returncode')})")
-        status = 502 if result.get("spawn_failed") else 200
-        result.pop("spawn_failed", None)
+        status = 200
+        if result.get("code") == "vps_setup_required":
+            status = 409
+        elif result.pop("spawn_failed", False):
+            status = 502
         self.send_json(
             status,
             {
@@ -627,8 +634,13 @@ class ApiHandler(BaseHTTPRequestHandler):
 
 
 def main():
+    global SESSION_VPS
     from android_console import show_menu
 
+    parser = argparse.ArgumentParser(description="Local diagnostics server")
+    parser.add_argument("--vps", type=vps_ssh.target, metavar="USER@HOST",
+                        help="Use existing SSH credentials for this destination during this run")
+    SESSION_VPS = parser.parse_args().vps
     if not SECRET_TOKEN.isascii() or not SECRET_TOKEN.isprintable() or SECRET_TOKEN.strip() != SECRET_TOKEN:
         raise SystemExit("RELAY_API_TOKEN must contain printable ASCII without outer whitespace")
     interactive = sys.stdin.isatty() and sys.stdout.isatty()
