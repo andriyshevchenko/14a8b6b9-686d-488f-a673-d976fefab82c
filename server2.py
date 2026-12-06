@@ -110,6 +110,22 @@ def local_catalog():
     return windows_diagnostics.COMMANDS if os.name == "nt" else {}
 
 
+def yolo_active(lease):
+    return IS_ANDROID and lease is not None and lease == WINDOW.lease()
+
+
+def needs_yolo(mode, cmd, stdin=None):
+    """Anything outside the plain catalog runs only inside the owner's YOLO window."""
+    command = cmd.strip(" ")
+    extended = mode != "vps" and command in android_diagnostics.EXTENDED_COMMANDS
+    return extended or not allowed(mode, command, stdin)
+
+
+def yolo_allows(mode, cmd, lease):
+    # YOLO: any shell command locally, any command on any VPS, stdin allowed.
+    return yolo_active(lease) and bool(cmd.strip(" ")) and (mode == "vps" or mode in local_modes())
+
+
 def allowed(mode, cmd, stdin=None):
     if stdin is not None:
         return False
@@ -193,18 +209,35 @@ def _kill_process_tree(proc):
     return None
 
 
+def _feed_stdin(pipe, data):
+    try:
+        pipe.write(data.encode("utf-8"))
+    except (BrokenPipeError, OSError, ValueError):
+        pass
+    finally:
+        try:
+            pipe.close()
+        except (BrokenPipeError, OSError):
+            pass
+
+
 @contextmanager
-def spawn_diagnostic(argv):
+def spawn_diagnostic(argv, stdin_data=None):
     if os.name == "nt":
+        if stdin_data is not None:
+            raise OSError("stdin is unsupported on Windows")
         from windows_job import spawn
 
         with spawn(argv) as child:
             yield child
         return
 
-    proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, start_new_session=True)
+    proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL if stdin_data is None else subprocess.PIPE,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
     try:
+        if stdin_data is not None:
+            # A separate writer keeps stdin from blocking the output drain.
+            threading.Thread(target=_feed_stdin, args=(proc.stdin, stdin_data), daemon=True).start()
         yield proc, _kill_process_tree
     finally:
         if proc.poll() is None:
@@ -212,6 +245,11 @@ def spawn_diagnostic(argv):
             proc.wait(timeout=3)
         proc.stdout.close()
         proc.stderr.close()
+        if proc.stdin is not None:
+            try:
+                proc.stdin.close()
+            except (BrokenPipeError, OSError):
+                pass
 
 
 class RunnerState:
@@ -248,35 +286,52 @@ def run_action(mode, cmd, target=None, timeout_seconds=COMMAND_TIMEOUT_SECONDS, 
 
 
 def _run_action(mode, cmd, target, timeout_seconds, stdin_data, proc_holder, lease):
+    def bind(value):
+        # A job is hidden with its YOLO window only if the window really governs it.
+        if proc_holder is not None:
+            proc_holder["window_bound"] = value
+        return value
+
     command = cmd.strip(" ")
-    extended = IS_ANDROID and mode != "vps" and command in android_diagnostics.EXTENDED_COMMANDS
-    if (extended and (lease is None or lease != WINDOW.lease())) or not allowed(mode, command, stdin_data):
+    unrestricted = needs_yolo(mode, command, stdin_data)
+    window_bound = bind(unrestricted)
+    if unrestricted and not yolo_allows(mode, command, lease):
         return {"ok": False, "error": "Command is not allowed", "spawn_failed": True}
     if proc_holder is not None and proc_holder["cancelled"]:
         return {"ok": False, "error": "Cancelled before start"}
-    window_bound = extended
     if mode == "vps":
         try:
             destination = vps_ssh.target(target)
             credential_target = SESSION_VPS
-            if SSH_APPROVALS is not None and SESSION_VPS is None:
+            if destination == SESSION_VPS:
+                pass
+            elif SSH_APPROVALS is not None and SSH_APPROVALS.is_saved(destination):
+                # A remembered destination keeps using the owner's own OpenSSH keys.
+                credential_target = destination
+            elif yolo_active(lease):
+                # YOLO: no confirmation, the owner's own keys, until the window ends.
+                credential_target = destination
+                window_bound = bind(True)
+            elif SSH_APPROVALS is not None and SSH_APPROVALS.interactive and SESSION_VPS is None:
                 def cancelled():
                     return RUNNERS.stopping.is_set() or (proc_holder is not None and proc_holder["cancelled"])
 
-                window_bound = lease is not None
-                answer = SSH_APPROVALS.request(destination, command, cancelled, lease=lease)
+                answer = SSH_APPROVALS.request(destination, command, cancelled)
                 if answer != "approved" or cancelled():
                     reason = "cancelled" if cancelled() else answer
                     return {"ok": False, "code": "approval_" + reason,
                             "error": f"Local SSH approval: {reason}"}
                 credential_target = destination
-            argv = vps_ssh.ssh_argv(destination, command, session_target=credential_target)
+            argv = vps_ssh.ssh_argv(destination, command, session_target=credential_target,
+                                    unrestricted=unrestricted)
         except vps_ssh.SetupRequired as exc:
             return {"ok": False, "error": str(exc), "code": "vps_setup_required"}
         except (ValueError, OSError, subprocess.SubprocessError) as exc:
             return {"ok": False, "error": str(exc), "spawn_failed": True}
     else:
         argv = local_catalog().get(command)
+        if argv is None and unrestricted:
+            argv = ("sh", "-c", command)  # YOLO: an arbitrary shell command on the phone.
         if argv is None:
             return {"ok": False, "error": "Permission expired", "spawn_failed": True}
 
@@ -302,7 +357,7 @@ def _run_action(mode, cmd, target, timeout_seconds, stdin_data, proc_holder, lea
     if error:
         return {"ok": False, "error": error}
     try:
-        with spawn_diagnostic([executable, *argv[1:]]) as (proc, terminate):
+        with spawn_diagnostic([executable, *argv[1:]], stdin_data) as (proc, terminate):
             try:
                 stdout, stderr, timed_out, error = collect(
                     proc, timeout_seconds, MAX_OUTPUT_BYTES, terminate, interruption
@@ -342,7 +397,9 @@ class JobManager:
 
     @staticmethod
     def _visible(job):
-        return job["lease"] is None or job["lease"] == WINDOW.lease()
+        if job["lease"] is None or job["_holder"].get("window_bound") is False:
+            return True
+        return job["lease"] == WINDOW.lease()
 
     @classmethod
     def list_jobs(cls):
@@ -523,11 +580,16 @@ class ApiHandler(BaseHTTPRequestHandler):
             "GET /jobs lists jobs. GET or DELETE /jobs/<id> inspects or cancels one.\n"
             "Payload fields: mode and cmd. For vps, supply target (user@host or host) unless the owner started with --vps.\n"
             f"Local modes: {', '.join(sorted(local_modes()))}. Local commands: {local}.\n"
-            "On interactive Termux, per-request targets can require local confirmation. "
-            "During Termux YOLO, approval of the first SSH destination covers the listed VPS "
-            "diagnostics for that exact account and host until YOLO ends. "
+            "On interactive Termux without --vps, a new user@host needs local confirmation; the owner "
+            "can remember it, after which the listed VPS diagnostics for that exact account and host "
+            "run without asking with the owner's own SSH keys, also after restarts, with --vps "
+            "and in background runs. "
             "Allow 30s for a decision, or POST /jobs and poll the returned job ID.\n"
             f"VPS mode: vps. VPS commands: {remote}.\n"
+            + ("YOLO is active: the lists above do not apply. Local modes run any shell command "
+               "(sh -c) on the phone, vps runs any command on any target with the owner's SSH keys "
+               "and no confirmation, stdin is accepted. Whatever runs outside the catalog stops when YOLO ends.\n"
+               if remaining() else "")
         )
 
     def do_GET(self):
@@ -537,7 +599,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                 {
                     "ok": True,
                     "status": "alive",
-                    "vps_configured": SSH_APPROVALS is not None or SESSION_VPS is not None or vps_ssh.identity().is_file(),
+                    "vps_configured": (SSH_APPROVALS is not None and (SSH_APPROVALS.interactive or bool(SSH_APPROVALS.saved())))
+                                      or SESSION_VPS is not None or vps_ssh.identity().is_file(),
                     "yolo_active": bool(remaining()),
                 },
             )
@@ -594,10 +657,12 @@ class ApiHandler(BaseHTTPRequestHandler):
         if req is None:
             return
 
-        extended = req.mode != "vps" and req.cmd.strip(" ") in android_diagnostics.EXTENDED_COMMANDS
-        interactive_ssh = req.mode == "vps" and SSH_APPROVALS is not None and SESSION_VPS is None
-        lease = WINDOW.lease() if extended or interactive_ssh else None
-        if (extended and lease is None) or not allowed(req.mode, req.cmd, req.stdin) or (req.target is not None and req.mode != "vps"):
+        yolo_lease = WINDOW.lease() if IS_ANDROID else None
+        unrestricted = needs_yolo(req.mode, req.cmd, req.stdin)
+        # VPS requests carry the lease too, so YOLO can skip the destination prompt.
+        lease = yolo_lease if unrestricted or req.mode == "vps" else None
+        if (unrestricted and not yolo_allows(req.mode, req.cmd, yolo_lease)) \
+                or (req.target is not None and req.mode != "vps"):
             audit("Command rejected")
             self.send_json(403, {"ok": False, "error": "Forbidden"})
             return
@@ -678,7 +743,7 @@ def main():
     with DiagnosticServer((HOST, PORT), ApiHandler) as server:
         address = f"{HOST}:{server.server_port}"
         if IS_ANDROID and interactive:
-            SSH_APPROVALS = SshApprovals(WINDOW)
+            SSH_APPROVALS = SshApprovals(vps_ssh.approved_store(), normalize=vps_ssh.target)
             worker = threading.Thread(target=server.serve_forever, daemon=True)
             worker.start()
             try:
@@ -692,6 +757,9 @@ def main():
                 worker.join()
                 RUNNERS.shutdown()
             return
+        # Without the Termux menu nobody can confirm, but remembered VPS still work.
+        SSH_APPROVALS = SshApprovals(vps_ssh.approved_store(), interactive=False,
+                                     normalize=vps_ssh.target)
         print(f"Diagnostics server listening on {address}", flush=True)
         if interactive and not _configured_token:
             print(f"X-Token: {SECRET_TOKEN}", flush=True)

@@ -21,6 +21,16 @@ import vps_ssh
 import windows_diagnostics
 
 
+def pending_from(approvals, case):
+    until = time.monotonic() + 2
+    while time.monotonic() < until:
+        item = approvals.current()
+        if item:
+            return item
+        time.sleep(0.01)
+    case.fail("SSH confirmation did not appear")
+
+
 class InputTests(unittest.TestCase):
     def test_existing_launchers_share_main(self):
         self.assertIs(server2_android.main, server.main)
@@ -177,6 +187,23 @@ class MenuTests(unittest.TestCase):
             self.assertEqual(self.menu.page, page)
             self.press("0")
         self.assertEqual(self.window.remaining(), 0)
+
+    def test_saved_vps_page_forgets_by_number(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / "approved_vps"
+            store.write_text("a@one.test\nb@two.test\n", encoding="utf-8")
+            approvals = android_console.SshApprovals(store)
+            menu = android_console.Menu(self.window, self.events.append, approvals)
+            menu.press(ord("4"))
+            self.assertEqual(menu.page, "vps")
+            menu.press(ord("9"))
+            menu.press(ord("2"))
+            self.assertEqual(approvals.saved(), ["a@one.test"])
+            self.assertEqual(store.read_text(encoding="utf-8"), "a@one.test\n")
+            self.assertEqual(android_console.SshApprovals(store).saved(), ["a@one.test"])
+            menu.press(ord("0"))
+            self.assertEqual(menu.page, "home")
+            self.assertEqual(self.window.remaining(), 0)
 
 
 class ProcessTests(unittest.TestCase):
@@ -404,7 +431,7 @@ class HttpTests(unittest.TestCase):
                 self.assertIsNone(second.answer)
                 approvals.decide(second, True)
                 self.wait_done(ack["job_id"])
-                ssh.assert_called_once_with("ops@box.test", "uname -r", session_target="ops@box.test")
+                ssh.assert_called_once_with("ops@box.test", "uname -r", session_target="ops@box.test", unrestricted=False)
                 _, ack = self.request("POST", "/jobs", payload)
                 third = prompt()
                 self.request("DELETE", "/jobs/" + ack["job_id"])
@@ -415,76 +442,226 @@ class HttpTests(unittest.TestCase):
                 approvals.close()
         self.assertEqual(android_console.SshApprovals().request("x", "id", lambda: False, 0), "expired")
 
-    def test_ssh_window_covers_same_account_only_until_expiry_or_disable(self):
-        now = [1000]
-        window = android_console.LocalWindow(lambda: now[0])
-        approvals = android_console.SshApprovals(window)
+    def test_remembered_vps_is_confirmed_once_and_survives_restart(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = Path(tmp.name) / "cfg" / "approved_vps"
+        approvals = android_console.SshApprovals(store)
 
         def pending():
-            until = time.monotonic() + 2
-            while time.monotonic() < until:
-                item = approvals.current()
-                if item:
-                    return item
-                time.sleep(0.01)
-            self.fail("SSH confirmation did not appear")
+            return pending_from(approvals, self)
 
         def ask(target="ops@box.test", cmd="uname -r"):
             return self.request("POST", "/ask", json.dumps(dict(mode="vps", target=target, cmd=cmd)))
 
-        with patch.object(server, "SSH_APPROVALS", approvals), patch.object(server, "WINDOW", window), \
-                patch.object(server, "SESSION_VPS", None), \
+        with patch.object(server, "SESSION_VPS", None), \
                 patch.object(vps_ssh, "ssh_argv", side_effect=ValueError("test stop")) as ssh, \
                 ThreadPoolExecutor(max_workers=1) as pool:
-            try:
-                window.enable()
-                first = pool.submit(ask)
-                shown = pending()
-                self.assertTrue(shown.binds_window)
-                approvals.decide(shown, True)
-                first.result()
-                self.assertEqual(approvals.active_destination(), "ops@box.test")
-                for command in ("uptime", "cat /var/run/reboot-required"):
-                    ask(cmd=command)
-                    ssh.assert_called_with("ops@box.test", command, session_target="ops@box.test")
-                self.assertEqual(ask(cmd="not-in-catalog")[0], 403)
-                for target in ("other@box.test", "ops@other.test"):
-                    other = pool.submit(ask, target)
-                    shown = pending()
-                    self.assertFalse(shown.binds_window)
-                    approvals.decide(shown, False)
-                    self.assertEqual(other.result()[0], 403)
-                now[0] += 1800
-                self.assertIsNone(approvals.active_destination())
-                window.enable()
-                again = pool.submit(ask)
-                shown = pending()
-                self.assertTrue(shown.binds_window)
-                window.disable()
-                approvals.decide(shown, True)
-                self.assertEqual(again.result()[0], 408)
-                self.assertIsNone(approvals.active_destination())
-                self.assertEqual(ssh.call_count, 3)
-            finally:
+            with patch.object(server, "SSH_APPROVALS", approvals):
+                try:
+                    once = pool.submit(ask)
+                    approvals.decide(pending(), True)
+                    once.result()
+                    self.assertEqual(approvals.saved(), [])
+                    self.assertFalse(store.exists())
+                    first = pool.submit(ask)
+                    self.assertTrue(approvals.decide(pending(), True, remember=True))
+                    first.result()
+                    self.assertEqual(store.read_text(encoding="utf-8"), "ops@box.test\n")
+                    for command in ("uptime", "cat /var/run/reboot-required"):
+                        ask(cmd=command)
+                        ssh.assert_called_with("ops@box.test", command, session_target="ops@box.test", unrestricted=False)
+                    self.assertIsNone(approvals.current())
+                    self.assertEqual(ask(cmd="not-in-catalog")[0], 403)
+                    for target in ("other@box.test", "ops@other.test"):
+                        other = pool.submit(ask, target)
+                        approvals.decide(pending(), False)
+                        self.assertEqual(other.result()[0], 403)
+                    self.assertEqual(approvals.saved(), ["ops@box.test"])
+                finally:
+                    approvals.close()
+
+            restarted = android_console.SshApprovals(store)
+            with patch.object(server, "SSH_APPROVALS", restarted):
+                try:
+                    calls = ssh.call_count
+                    ask(cmd="hostname")
+                    self.assertEqual(ssh.call_count, calls + 1)
+                    self.assertTrue(restarted.forget("ops@box.test"))
+                    self.assertEqual(store.read_text(encoding="utf-8"), "")
+                    again = pool.submit(ask)
+                    restarted.decide(pending_from(restarted, self), False)
+                    self.assertEqual(again.result()[0], 403)
+                    self.assertEqual(ssh.call_count, calls + 1)
+                finally:
+                    restarted.close()
+
+    def test_remembered_vps_uses_own_keys_in_background_and_with_startup_vps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / "approved_vps"
+            store.write_text("ops@saved.test\n", encoding="utf-8")
+            cases = (
+                (False, None, "ops@saved.test", "ops@saved.test"),
+                (False, None, "ops@new.test", None),
+                (True, "owner@box.test", "ops@saved.test", "ops@saved.test"),
+                (True, "owner@box.test", "ops@new.test", "owner@box.test"),
+                (True, "owner@box.test", "owner@box.test", "owner@box.test"),
+            )
+            for interactive, session, target, credentials in cases:
+                approvals = android_console.SshApprovals(store, interactive=interactive)
+                with self.subTest(interactive=interactive, session=session, target=target), \
+                        patch.object(server, "SSH_APPROVALS", approvals), \
+                        patch.object(server, "SESSION_VPS", session), \
+                        patch.object(vps_ssh, "ssh_argv", side_effect=ValueError("test stop")) as ssh:
+                    payload = {"mode": "vps", "target": target, "cmd": "uptime"}
+                    started = time.monotonic()
+                    self.request("POST", "/ask", json.dumps(payload))
+                    self.assertLess(time.monotonic() - started, 2)
+                    self.assertIsNone(approvals.current())
+                    ssh.assert_called_once_with(target, "uptime", session_target=credentials, unrestricted=False)
                 approvals.close()
+            background = android_console.SshApprovals(store, interactive=False)
+            with patch.object(server, "SSH_APPROVALS", background), \
+                    patch.object(server, "SESSION_VPS", None), \
+                    patch.object(Path, "home", return_value=Path(tmp)):
+                self.assertTrue(self.request("GET", "/health")[1]["vps_configured"])
+
+    def test_catalog_vps_job_stays_visible_after_yolo_but_free_job_does_not(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / "approved_vps"
+            store.write_text("ops@saved.test\n", encoding="utf-8")
+            approvals = android_console.SshApprovals(store, normalize=vps_ssh.target)
+            with patch.object(server, "SSH_APPROVALS", approvals), \
+                    patch.object(server, "SESSION_VPS", "owner@box.test"), \
+                    patch.object(vps_ssh, "ssh_argv", side_effect=ValueError("test stop")):
+                server.WINDOW.enable()
+                jobs = {}
+                for name, body in (("saved", {"target": "ops@saved.test", "cmd": "uptime"}),
+                                   ("session", {"target": "owner@box.test", "cmd": "uptime"}),
+                                   ("free", {"target": "ops@saved.test", "cmd": "journalctl -n 5"}),
+                                   ("fresh", {"target": "ops@fresh.test", "cmd": "uptime"})):
+                    status, ack = self.request("POST", "/jobs", json.dumps({"mode": "vps", **body}))
+                    self.assertEqual(status, 202)
+                    jobs[name] = ack["job_id"]
+                    self.wait_done(ack["job_id"])
+                server.WINDOW.disable()
+                visible = {job["id"] for job in self.request("GET", "/jobs")[1]["jobs"]}
+                self.assertEqual(visible, {jobs["saved"], jobs["session"]})
+                self.assertEqual(self.request("GET", "/jobs/" + jobs["saved"])[0], 200)
+                self.assertEqual(self.request("GET", "/jobs/" + jobs["free"])[0], 404)
+            approvals.close()
+
+    def test_store_file_is_live_and_normalised(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / "approved_vps"
+            store.write_text("# mine\nops@one.test\n  bad host  \nbare.test\nOPS@[2001:DB8::1]\n",
+                             encoding="utf-8")
+            with patch.dict(os.environ, {"VPS_USER": "root"}):
+                approvals = android_console.SshApprovals(store, normalize=vps_ssh.target)
+                self.assertEqual(approvals.saved(), ["ops@one.test", "root@bare.test"])
+                store.write_text("root@bare.test\n", encoding="utf-8")
+                self.assertFalse(approvals.is_saved("ops@one.test"))
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    answer = pool.submit(approvals.request, "ops@two.test", "id", lambda: False)
+                    approvals.decide(pending_from(approvals, self), True, remember=True)
+                    self.assertEqual(answer.result(), "approved")
+                self.assertEqual(store.read_text(encoding="utf-8"), "root@bare.test\nops@two.test\n")
+                other = android_console.SshApprovals(store, normalize=vps_ssh.target)
+                self.assertTrue(other.forget("ops@two.test"))
+                self.assertFalse(approvals.is_saved("ops@two.test"))
+                approvals.close()
+                other.close()
+
+    def test_unreadable_store_still_allows_this_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            blocker = Path(tmp) / "file"
+            blocker.write_text("x", encoding="utf-8")
+            approvals = android_console.SshApprovals(blocker / "approved_vps")
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                answer = pool.submit(approvals.request, "ops@box.test", "id", lambda: False)
+                pending_from(approvals, self)
+                approvals.decide(approvals.current(), True, remember=True)
+                self.assertEqual(answer.result(), "approved")
+            self.assertEqual(approvals.request("ops@box.test", "id", lambda: False), "approved")
+            approvals.close()
 
     def test_live_menu_permission_changes(self):
         menu = android_console.Menu(server.WINDOW, lambda message: None)
         data = json.dumps(dict(mode="phone", cmd="cat /proc/meminfo"))
+        free = (dict(mode="phone", cmd="id", stdin=""),
+                dict(mode="phone", cmd="hostname; id"),
+                dict(mode="local", cmd="ls -la /sdcard | head"),
+                dict(mode="vps", cmd="systemctl restart nginx", target="ops@any.test"))
         with patch.object(server, "run_action", return_value={"ok": True}) as run:
             menu.press(ord("1"))
             self.assertEqual(self.request("POST", "/ask", data)[0], 403)
+            for request in free:
+                self.assertEqual(self.request("POST", "/jobs", json.dumps(request))[0], 403)
+            self.assertNotIn("YOLO is active", self.request("GET", "/skill")[1])
             self.assertEqual(self.request("GET", "/health")[0], 200)
             menu.press(ord("2"))
+            lease = server.WINDOW.lease()
             self.assertEqual(self.request("POST", "/ask", data)[0], 200)
-            for request in (dict(mode="phone", cmd="id", stdin=""),
-                            dict(mode="vps", cmd="cat /proc/meminfo"),
+            self.assertIn("YOLO is active", self.request("GET", "/skill")[1])
+            for request in free:
+                self.assertEqual(self.request("POST", "/ask", json.dumps(request))[0], 200)
+                self.assertEqual(run.call_args.kwargs["lease"], lease)
+            for request in (dict(mode="phone", cmd="  "),
                             dict(mode="local", cmd="hostname", target="server"),
-                            dict(mode="phone", cmd="hostname; id")):
+                            dict(mode="nope", cmd="id")):
                 self.assertEqual(self.request("POST", "/jobs", json.dumps(request))[0], 403)
             menu.press(ord("1"))
             self.assertEqual(self.request("POST", "/ask", data)[0], 403)
-            run.assert_called_once()
+            self.assertEqual(run.call_count, 1 + len(free))
+
+    @unittest.skipUnless(os.name == "posix", "POSIX shell")
+    def test_yolo_runs_shell_with_stdin_and_stops_when_window_ends(self):
+        window = android_console.LocalWindow()
+        sh = shutil.which("sh")
+        with patch.object(server, "WINDOW", window), \
+                patch.object(server.sys, "base_prefix", str(Path(sh).parent.parent)):
+            self.assertIn("not allowed", server.run_action("phone", "echo hi | tr a-z A-Z")["error"])
+            window.enable()
+            lease = window.lease()
+            result = server.run_action("phone", "echo hi | tr a-z A-Z; cat", stdin_data="ввід\n", lease=lease)
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["stdout"], "HI\nввід\n")
+            outcome = {}
+            thread = threading.Thread(target=lambda: outcome.update(
+                server.run_action("phone", "sleep 20", lease=lease)))
+            thread.start()
+            time.sleep(0.3)
+            window.disable()
+            thread.join(3)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(outcome["error"], "Permission expired")
+            self.assertIn("not allowed", server.run_action("phone", "id; id", lease=lease)["error"])
+
+    def test_yolo_vps_any_command_any_target_with_own_keys(self):
+        window = android_console.LocalWindow()
+        approvals = android_console.SshApprovals()
+        window.enable()
+        lease = window.lease()
+        with patch.object(server, "WINDOW", window), patch.object(server, "SSH_APPROVALS", approvals), \
+                patch.object(server, "SESSION_VPS", None), \
+                patch.object(vps_ssh, "ssh_argv", side_effect=ValueError("test stop")) as ssh:
+            server.run_action("vps", "journalctl -n 50", target="root@fresh.test", lease=lease)
+            ssh.assert_called_once_with("root@fresh.test", "journalctl -n 50",
+                                        session_target="root@fresh.test", unrestricted=True)
+            self.assertIsNone(approvals.current())
+            self.assertEqual(approvals.saved(), [])
+            window.disable()
+            ssh.reset_mock()
+            self.assertIn("not allowed", server.run_action(
+                "vps", "journalctl -n 50", target="root@fresh.test", lease=lease)["error"])
+            ssh.assert_not_called()
+        approvals.close()
+        argv = vps_ssh.ssh_argv("ops@box.test", "rm -rf /tmp/x", session_target="ops@box.test",
+                                unrestricted=True)
+        self.assertEqual(argv[-2:], ["ops@box.test", "rm -rf /tmp/x"])
+        with self.assertRaisesRegex(ValueError, "Unknown VPS diagnostic"):
+            vps_ssh.ssh_argv("ops@box.test", "rm -rf /tmp/x", session_target="other@box.test",
+                             unrestricted=True)
 
     def test_invalid_framing_has_no_side_effect(self):
         data = b'{"mode":"phone","cmd":"id"}'
@@ -593,7 +770,9 @@ class TerminalTests(unittest.TestCase):
             fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", height, width, 0, 0))
 
         resize(18, 60)
-        env = dict(os.environ, TERMUX_VERSION="test", TERM="xterm-256color",
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        env = dict(os.environ, TERMUX_VERSION="test", TERM="xterm-256color", HOME=home.name,
                    PORT="0", RELAY_API_TOKEN="test-menu-only")
         try:
             proc = subprocess.Popen([sys.executable, server2_android.__file__], env=env,
@@ -659,5 +838,20 @@ class TerminalTests(unittest.TestCase):
             self.assertIn(b"uname -r", output)
             os.write(master, b"0")
             self.assertEqual(reply.result()[0], 403)
+
+            reply = pool.submit(ask)
+            until = time.monotonic() + 4
+            output = b""
+            while "[7] Дозволити".encode() not in output and time.monotonic() < until:
+                if select.select([master], [], [], 0.1)[0]:
+                    output += os.read(master, 8192)
+            os.write(master, b"7")
+            self.assertNotIn(reply.result()[0], (403, 408, 409))
+            store = Path(home.name) / ".config" / "termux-diagnostics" / "approved_vps"
+            self.assertEqual(store.read_text(encoding="utf-8"), "ops@menu.test\n")
+            started = time.monotonic()
+            self.assertNotIn(pool.submit(ask).result()[0], (403, 408, 409))
+            # Without the remembered entry this would wait 30 s for a prompt.
+            self.assertLess(time.monotonic() - started, 15)
         proc.send_signal(signal.SIGINT)
         self.assertEqual(proc.wait(timeout=4), 0)

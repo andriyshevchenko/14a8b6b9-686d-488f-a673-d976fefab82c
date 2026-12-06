@@ -1,12 +1,16 @@
 """Owner controls for the Termux foreground terminal."""
 
+import contextlib
 import math
+import os
 import sys
+import tempfile
 import textwrap
 import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from pathlib import Path
 
 
 def elapsed_clock():
@@ -48,31 +52,82 @@ class SshPrompt:
     destination: str
     command: str
     deadline: float
-    binds_window: bool = False
     answer: str | None = None
+    remember: bool = False
 
 
 class SshApprovals:
-    """A one-shot decision or a grant for one destination in one YOLO window."""
+    """Owner decisions for SSH destinations; remembered ones survive restarts.
 
-    def __init__(self, window=None):
-        self._window = window
-        self._grant = None
+    The file is the source of truth and is re-read on every check, so a line removed by
+    hand or by another server process takes effect at once.
+    """
+
+    def __init__(self, store=None, interactive=True, normalize=None):
+        self.interactive = interactive  # False: nobody can answer, use the saved list only.
+        self._store = Path(store) if store is not None else None
+        self._normalize = normalize or (lambda value: value)
+        self._unsaved = []  # Remembered in this run, but the file could not be written.
         self._changed = threading.Condition()
         self._pending = None
         self._closed = False
 
-    def request(self, destination, command, cancelled, timeout=30, *, lease=None):
+    def _read(self):
+        if self._store is None:
+            return []
+        try:
+            lines = self._store.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeDecodeError):
+            return []
+        saved = []
+        for line in lines:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            try:
+                line = self._normalize(line)
+            except ValueError:
+                continue
+            if line not in saved:
+                saved.append(line)
+        return saved
+
+    def _current(self):
+        saved = self._read()
+        return saved + [item for item in self._unsaved if item not in saved]
+
+    def _write(self, items):
+        if self._store is None:
+            return False
+        try:
+            self._store.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=self._store.parent, prefix=".approved_vps.")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write("".join(item + "\n" for item in items))
+                os.replace(tmp, self._store)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp)
+                raise
+            return True
+        except OSError:
+            return False
+
+    def _remember(self, destination):
+        saved = self._read()
+        if destination in saved:
+            return
+        if not self._write(saved + [destination]) and destination not in self._unsaved:
+            self._unsaved.append(destination)  # The decision still applies to this run.
+
+    def request(self, destination, command, cancelled, timeout=30):
         prompt = SshPrompt(destination, command, elapsed_clock() + timeout)
         with self._changed:
             if self._closed or cancelled():
                 return "cancelled"
-            if lease is not None:
-                if self._window is None or self._window.lease() != lease:
-                    return "expired"
-                if self._grant == (lease, destination):
-                    return "approved"
-                prompt.binds_window = self._grant is None or self._grant[0] != lease
+            if destination in self._current():
+                return "approved"
             if self._pending is not None:
                 return "busy"
             self._pending = prompt
@@ -80,14 +135,12 @@ class SshApprovals:
                 while True:
                     if self._closed or cancelled():
                         return "cancelled"
-                    if lease is not None and self._window.lease() != lease:
-                        return "expired"
+                    if prompt.answer is not None:
+                        if prompt.answer == "approved" and prompt.remember:
+                            self._remember(destination)
+                        return prompt.answer
                     if elapsed_clock() >= prompt.deadline:
                         return "expired"
-                    if prompt.answer is not None:
-                        if prompt.answer == "approved" and prompt.binds_window:
-                            self._grant = (lease, destination)
-                        return prompt.answer
                     self._changed.wait(min(0.1, max(0, prompt.deadline - elapsed_clock())))
             finally:
                 self._pending = None
@@ -96,29 +149,47 @@ class SshApprovals:
         with self._changed:
             return self._pending
 
-    def decide(self, shown, allow):
+    def decide(self, shown, allow, remember=False):
         with self._changed:
-            if shown is not None and shown is self._pending and shown.answer is None:
+            if shown is not None and shown is self._pending and shown.answer is None \
+                    and not self._closed:
                 shown.answer = "approved" if allow else "denied"
+                shown.remember = bool(allow and remember)
                 self._changed.notify_all()
+                return True
+            return False
 
-    def active_destination(self):
+    def saved(self):
         with self._changed:
-            if self._grant and self._window.lease() == self._grant[0]:
-                return self._grant[1]
-            return None
+            return self._current()
+
+    def is_saved(self, destination):
+        with self._changed:
+            return destination in self._current()
+
+    def forget(self, destination):
+        with self._changed:
+            found = destination in self._unsaved
+            if found:
+                self._unsaved.remove(destination)
+            saved = self._read()
+            if destination in saved:
+                saved.remove(destination)
+                self._write(saved)
+                found = True
+            return found
 
     def close(self):
         with self._changed:
             self._closed = True
-            self._grant = None
             self._changed.notify_all()
 
 
 class Menu:
-    def __init__(self, window, audit):
+    def __init__(self, window, audit, approvals=None):
         self.window = window
         self.audit = audit
+        self.approvals = approvals
         self.page = "home"
 
     def press(self, key):
@@ -129,6 +200,14 @@ class Menu:
                 self.page = "home"
             elif key in (ord("0"), 27):
                 self.page = "home"
+        elif self.page == "vps":
+            if key in (ord("0"), 27):
+                self.page = "home"
+            elif ord("1") <= key <= ord("9"):
+                saved = self.approvals.saved()
+                index = key - ord("1")
+                if index < len(saved) and self.approvals.forget(saved[index]):
+                    self.audit(f"VPS забуто: {saved[index]}")
         elif self.page != "home":
             if key in (ord("0"), 27):
                 self.page = "home"
@@ -142,12 +221,14 @@ class Menu:
             self.page = "log"
         elif key == ord("3"):
             self.page = "token"
+        elif key == ord("4") and self.approvals is not None:
+            self.page = "vps"
 
 
 def show_menu(window, token, address, audit, recent, approvals):
     import curses
 
-    menu = Menu(window, audit)
+    menu = Menu(window, audit, approvals)
 
     def draw(screen):
         try:
@@ -158,7 +239,7 @@ def show_menu(window, token, address, audit, recent, approvals):
         last_prompt = None
         while True:
             left = window.remaining()
-            state = f"увімкнено · {left // 60:02}:{left % 60:02}" if left else "вимкнено"
+            state = f"без обмежень · {left // 60:02}:{left % 60:02}" if left else "вимкнено"
             lines = [f"Сервер ● працює  {address}", f"YOLO   {state}", ""]
             prompt = approvals.current()
             can_approve = False
@@ -166,19 +247,27 @@ def show_menu(window, token, address, audit, recent, approvals):
                 height, width = screen.getmaxyx()
                 width = max(1, width - 1)
                 lines = []
-                allow = ("[7] Діагностика цього VPS до кінця YOLO"
-                         if prompt.binds_window else "[7] Дозволити один раз")
-                for item in ("SSH-запит", prompt.destination, prompt.command, allow, "[0] Відхилити"):
+                for item in ("SSH-запит (новий VPS)", prompt.destination, prompt.command,
+                             "[7] Дозволити й запам’ятати", "[8] Лише цей раз", "[0] Відхилити"):
                     lines.extend(textwrap.wrap(item, width, break_on_hyphens=False))
                 can_approve = len(lines) <= height and width > 1
                 if not can_approve:
                     lines = ["Збільш екран для перегляду запиту", "[0] Відхилити"]
             elif menu.page == "confirm":
                 end = datetime.now() + timedelta(minutes=30)
-                lines += [f"Дозволити діагностику до {end:%H:%M}?",
-                          "Wi-Fi, пам’ять і діагностика VPS.",
-                          "Перший VPS підтверди один раз.",
+                lines += [f"YOLO без обмежень до {end:%H:%M}?",
+                          "Будь-які команди на телефоні",
+                          "і на будь-якому VPS твоїми ключами,",
+                          "без підтверджень.",
                           "[2] Так, увімкнути", "[0] Скасувати"]
+            elif menu.page == "vps":
+                saved = approvals.saved()
+                lines += ["[0] Назад", "Запам’ятані VPS"]
+                if not saved:
+                    lines += ["Поки немає"]
+                lines += [f"[{n}] Забути {item}" for n, item in enumerate(saved[:9], 1)]
+                if len(saved) > 9:
+                    lines += [f"…ще {len(saved) - 9} у файлі"]
             elif menu.page == "log":
                 lines += ["[0] Назад", "Журнал (останні події згори)", *reversed(recent())]
             elif menu.page == "token":
@@ -187,10 +276,8 @@ def show_menu(window, token, address, audit, recent, approvals):
                 lines += [token[i:i + width] for i in range(0, len(token), width)]
             else:
                 toggle = "Вимкнути зараз" if left else "Увімкнути YOLO на 30 хвилин"
-                active = approvals.active_destination()
-                if active:
-                    lines += [f"VPS: {active}"]
-                lines += [f"[1] {toggle}", "[2] Журнал", "[3] Показати API-токен", "Ctrl+C  Зупинити сервер"]
+                lines += [f"[1] {toggle}", "[2] Журнал", "[3] Показати API-токен",
+                          f"[4] Запам’ятані VPS ({len(approvals.saved())})", "Ctrl+C  Зупинити сервер"]
             try:
                 if prompt is not last_prompt:
                     curses.flushinp()
@@ -207,6 +294,9 @@ def show_menu(window, token, address, audit, recent, approvals):
             elif key in (ord("0"), 27):
                 approvals.decide(prompt, False)
             elif key == ord("7") and can_approve:
+                if approvals.decide(prompt, True, remember=True):
+                    audit(f"VPS запам’ятано: {prompt.destination}")
+            elif key == ord("8") and can_approve:
                 approvals.decide(prompt, True)
 
     def paint(screen, lines):

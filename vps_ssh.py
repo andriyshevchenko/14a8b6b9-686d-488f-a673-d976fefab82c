@@ -39,6 +39,11 @@ def identity():
     return Path.home() / ".config" / "termux-diagnostics" / "id_ed25519"
 
 
+def approved_store():
+    """user@host lines the owner chose to remember in the Termux menu."""
+    return Path.home() / ".config" / "termux-diagnostics" / "approved_vps"
+
+
 def keygen():
     if os.name == "nt":
         return str(Path(os.environ["SystemRoot"]) / "System32" / "OpenSSH" / "ssh-keygen.exe")
@@ -90,9 +95,10 @@ class SetupRequired(ValueError):
     """The local SSH credentials or trust settings need attention."""
 
 
-def ssh_argv(destination, command, *, session_target=None):
+def ssh_argv(destination, command, *, session_target=None, unrestricted=False):
     destination = target(destination)
-    if command not in COMMANDS:
+    # Any remote command needs the owner's keys; the diagnostics key is pinned to COMMANDS by sshd.
+    if not (command in COMMANDS or (unrestricted and command and destination == session_target)):
         raise ValueError("Unknown VPS diagnostic")
     if destination == session_target:
         # Only the local startup argument can authorize normal SSH credentials.
