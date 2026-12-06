@@ -367,14 +367,7 @@ class JobManager:
         with cls._lock:
             now = time.monotonic()
             return [
-                {
-                    "id": job["id"],
-                    "mode": job["mode"],
-                    "cmd": job["cmd"],
-                    "target": job["target"],
-                    "status": job["status"],
-                    "elapsed_seconds": round((job["finished_at"] or now) - job["started_at"], 1),
-                }
+                cls._summary(job, now)
                 for job in cls._jobs.values() if cls._visible(job)
             ]
 
@@ -440,18 +433,17 @@ class JobManager:
             job = cls._jobs.get(job_id)
             if not job or not cls._visible(job):
                 return None
-            return cls._snapshot(job)
+            return {**cls._summary(job, time.monotonic()), "result": job["result"]}
 
     @staticmethod
-    def _snapshot(job):
+    def _summary(job, now):
         return {
             "id": job["id"],
             "mode": job["mode"],
             "cmd": job["cmd"],
             "target": job["target"],
             "status": job["status"],
-            "elapsed_seconds": round((job["finished_at"] or time.monotonic()) - job["started_at"], 1),
-            "result": job["result"],
+            "elapsed_seconds": round((job["finished_at"] or now) - job["started_at"], 1),
         }
 
     @classmethod
@@ -464,7 +456,7 @@ class JobManager:
                 return None
             if job["status"] == "running":
                 job["_holder"]["cancelled"] = True
-            return cls._snapshot(job)
+            return {**cls._summary(job, time.monotonic()), "result": job["result"]}
 
 
 class DiagnosticServer(ThreadingHTTPServer):
@@ -515,15 +507,29 @@ class ApiHandler(BaseHTTPRequestHandler):
         pass  # Raw request lines may contain credentials.
 
     def send_json(self, status, payload):
-        body = json.dumps(payload).encode("utf-8")
+        self._send_body(status, "application/json", json.dumps(payload).encode("utf-8"))
+
+    def _send_body(self, status, content_type, body):
         try:
             self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Type", f"{content_type}; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
             pass
+
+    def _require_token(self):
+        if token_matches(self.headers.get("X-Token", ""), SECRET_TOKEN):
+            return True
+        self.send_json(403, {"ok": False, "error": "Forbidden"})
+        return False
+
+    def _send_job(self, job):
+        if job is None:
+            self.send_json(404, {"ok": False, "error": "Job not found"})
+        else:
+            self.send_json(200, {"ok": True, **job})
 
     def build_skill_doc(self):
         local = ", ".join(sorted(local_catalog()))
@@ -550,72 +556,56 @@ class ApiHandler(BaseHTTPRequestHandler):
                 },
             )
             return
+        is_job_detail = self.path.startswith(f"{JOBS_PATH}/")
+        if self.path not in {JOBS_PATH, SKILL_PATH} and not is_job_detail:
+            self.send_json(404, {"ok": False, "error": "Not found"})
+            return
+        if not self._require_token():
+            return
         if self.path == JOBS_PATH:
-            if not token_matches(self.headers.get("X-Token", ""), SECRET_TOKEN):
-                self.send_json(403, {"ok": False, "error": "Forbidden"})
-                return
             self.send_json(200, {"ok": True, "jobs": JobManager.list_jobs()})
-            return
-        if self.path.startswith(f"{JOBS_PATH}/"):
-            if not token_matches(self.headers.get("X-Token", ""), SECRET_TOKEN):
-                self.send_json(403, {"ok": False, "error": "Forbidden"})
-                return
-            job_id = self.path[len(f"{JOBS_PATH}/"):]
-            job = JobManager.get_job(job_id)
-            if not job:
-                self.send_json(404, {"ok": False, "error": "Job not found"})
-                return
-            self.send_json(200, {"ok": True, **job})
-            return
-        if self.path != SKILL_PATH:
-            self.send_json(404, {"ok": False, "error": "Not found"})
-            return
-        if not token_matches(self.headers.get("X-Token", ""), SECRET_TOKEN):
-            self.send_json(403, {"ok": False, "error": "Forbidden"})
-            return
-        body = self.build_skill_doc().encode("utf-8")
-        try:
-            self.send_response(200)
-            self.send_header("Content-Type", "text/markdown; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-        except (BrokenPipeError, ConnectionResetError, TimeoutError):
-            pass
+        elif is_job_detail:
+            self._send_job(JobManager.get_job(self.path[len(JOBS_PATH) + 1:]))
+        else:
+            self._send_body(200, "text/markdown", self.build_skill_doc().encode("utf-8"))
 
-    def do_POST(self):
-        if self.path not in {ASK_PATH, JOBS_PATH}:
-            self.send_json(404, {"ok": False, "error": "Not found"})
-            return
-        if not token_matches(self.headers.get("X-Token", ""), SECRET_TOKEN):
-            self.send_json(403, {"ok": False, "error": "Forbidden"})
-            return
+    def _read_command_request(self, allow_timeout):
         lengths = self.headers.get_all("Content-Length", [])
         if ("Transfer-Encoding" in self.headers or len(lengths) != 1
                 or not re.fullmatch(r"[0-9]{1,18}", lengths[0])):
             self.send_json(400, {"ok": False, "error": "Invalid Content-Length"})
-            return
+            return None
         length = int(lengths[0])
         if length > MAX_BODY_BYTES:
             self.send_json(413, {"ok": False, "error": "Request body is too large"})
-            return
+            return None
 
         try:
             raw_body = self.rfile.read(length)
         except (socket.timeout, TimeoutError):
             self.send_json(408, {"ok": False, "error": "Request body read timed out"})
-            return
+            return None
 
         self.read_deadline.cancel()
         if len(raw_body) != length:
             self.send_json(400, {"ok": False, "error": "Incomplete request body"})
-            return
+            return None
 
-        is_job = self.path == JOBS_PATH
         try:
-            req = parse_command_payload(raw_body, allow_timeout=is_job)
+            return parse_command_payload(raw_body, allow_timeout=allow_timeout)
         except ValueError as exc:
             self.send_json(400, {"ok": False, "error": str(exc)})
+            return None
+
+    def do_POST(self):
+        if self.path not in {ASK_PATH, JOBS_PATH}:
+            self.send_json(404, {"ok": False, "error": "Not found"})
+            return
+        if not self._require_token():
+            return
+        is_job = self.path == JOBS_PATH
+        req = self._read_command_request(allow_timeout=is_job)
+        if req is None:
             return
 
         extended = req.mode != "vps" and req.cmd.strip(" ") in android_diagnostics.EXTENDED_COMMANDS
@@ -673,18 +663,11 @@ class ApiHandler(BaseHTTPRequestHandler):
         )
 
     def do_DELETE(self):
-        if self.path.startswith(f"{JOBS_PATH}/"):
-            if not token_matches(self.headers.get("X-Token", ""), SECRET_TOKEN):
-                self.send_json(403, {"ok": False, "error": "Forbidden"})
-                return
-            job_id = self.path[len(f"{JOBS_PATH}/"):]
-            job = JobManager.cancel_job(job_id)
-            if not job:
-                self.send_json(404, {"ok": False, "error": "Job not found"})
-                return
-            self.send_json(200, {"ok": True, **job})
+        if not self.path.startswith(f"{JOBS_PATH}/"):
+            self.send_json(404, {"ok": False, "error": "Not found"})
             return
-        self.send_json(404, {"ok": False, "error": "Not found"})
+        if self._require_token():
+            self._send_job(JobManager.cancel_job(self.path[len(JOBS_PATH) + 1:]))
 
 
 def main():
