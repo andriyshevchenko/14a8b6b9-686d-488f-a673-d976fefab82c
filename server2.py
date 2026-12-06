@@ -358,6 +358,10 @@ class JobManager:
             if old_job["status"] != "running":
                 del cls._jobs[old_id]
 
+    @staticmethod
+    def _visible(job):
+        return job["lease"] is None or job["lease"] == WINDOW.lease()
+
     @classmethod
     def list_jobs(cls):
         with cls._lock:
@@ -371,7 +375,7 @@ class JobManager:
                     "status": job["status"],
                     "elapsed_seconds": round((job["finished_at"] or now) - job["started_at"], 1),
                 }
-                for job in cls._jobs.values()
+                for job in cls._jobs.values() if cls._visible(job)
             ]
 
     @classmethod
@@ -389,6 +393,7 @@ class JobManager:
             "status": "running",
             "started_at": time.monotonic(),
             "finished_at": None,
+            "lease": lease,
             "result": None,
             "_holder": holder,
         }
@@ -433,7 +438,7 @@ class JobManager:
             return None
         with cls._lock:
             job = cls._jobs.get(job_id)
-            if not job:
+            if not job or not cls._visible(job):
                 return None
             return cls._snapshot(job)
 
@@ -455,7 +460,7 @@ class JobManager:
             return None
         with cls._lock:
             job = cls._jobs.get(job_id)
-            if not job:
+            if not job or not cls._visible(job):
                 return None
             if job["status"] == "running":
                 job["_holder"]["cancelled"] = True

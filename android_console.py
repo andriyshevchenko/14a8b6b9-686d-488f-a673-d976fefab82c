@@ -7,8 +7,15 @@ import time
 from datetime import datetime, timedelta
 
 
+def elapsed_clock():
+    # Android deep sleep also counts toward the owner's 30-minute grant.
+    if hasattr(time, "CLOCK_BOOTTIME"):
+        return time.clock_gettime(time.CLOCK_BOOTTIME)
+    return time.monotonic()
+
+
 class LocalWindow:
-    def __init__(self, clock=time.monotonic):
+    def __init__(self, clock=elapsed_clock):
         self._clock = clock
         self._deadline = 0
         self._generation = 0

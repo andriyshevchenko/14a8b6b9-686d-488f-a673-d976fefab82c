@@ -175,6 +175,24 @@ class ProcessTests(unittest.TestCase):
         self.assertTrue(result["ok"], result)
         self.assertEqual(result["stdout"].strip(), "Ж")
 
+    def test_descendant_stops_even_after_parent_exits(self):
+        with tempfile.TemporaryDirectory() as directory:
+            started = Path(directory) / "started"
+            escaped = Path(directory) / "escaped"
+            child = (
+                f"import pathlib,time; pathlib.Path({str(started)!r}).touch(); "
+                f"time.sleep(2); pathlib.Path({str(escaped)!r}).touch()"
+            )
+            parent = (
+                f"import subprocess,sys; subprocess.Popen([sys.executable,'-c',{child!r}], "
+                "stdout=sys.stdout, stderr=sys.stderr)"
+            )
+            result = self.run_probe(parent, timeout_seconds=1.2)
+            self.assertTrue(started.exists())
+            self.assertTrue(result["timed_out"])
+            time.sleep(1.5)
+            self.assertFalse(escaped.exists())
+
     def test_missing_program(self):
         with patch.object(server, "IS_ANDROID", True), patch.object(subprocess, "Popen", side_effect=FileNotFoundError):
             self.assertTrue(server.run_action("phone", "id")["spawn_failed"])
@@ -320,6 +338,27 @@ class HttpTests(unittest.TestCase):
         self.assertEqual(finished["status"], "done")
         with patch.object(server.time, "monotonic", return_value=time.monotonic() + 100):
             self.assertEqual(server.JobManager.get_job(job["id"])["elapsed_seconds"], job["elapsed_seconds"])
+
+    def test_completed_extended_job_is_bound_to_original_window(self):
+        server.WINDOW.enable()
+        with patch.object(server, "run_action", return_value={"ok": True, "stdout": "private"}):
+            status, ack = self.request("POST", "/jobs", '{"mode":"phone","cmd":"cat /proc/meminfo"}')
+            self.assertEqual(status, 202)
+            job = self.wait_done(ack["job_id"])
+        self.assertEqual(job["result"]["stdout"], "private")
+        server.WINDOW.disable()
+        server.WINDOW.enable()
+        self.assertEqual(self.request("GET", "/jobs")[1]["jobs"], [])
+        self.assertEqual(self.request("GET", "/jobs/" + job["id"])[0], 404)
+
+    def test_old_lease_cannot_start_after_reenable(self):
+        server.WINDOW.enable()
+        lease = server.WINDOW.lease()
+        server.WINDOW.disable()
+        server.WINDOW.enable()
+        with patch.object(server, "spawn_diagnostic") as spawn:
+            self.assertFalse(server.run_action("phone", "cat /proc/meminfo", lease=lease)["ok"])
+            spawn.assert_not_called()
 
     def test_sync_nonzero_spawn_error_and_busy(self):
         body = '{"mode":"phone","cmd":"id"}'
