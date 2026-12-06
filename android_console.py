@@ -281,10 +281,12 @@ class Menu:
                 self.page = "confirm"
         elif key == ord("2"):
             self.page = "log"
-        elif key == ord("3") and self.bootstrap is not None:
-            self._ask_url()
+        elif key == ord("3"):
+            self.page = "token"
         elif key == ord("4") and self.approvals is not None:
             self.page = "vps"
+        elif key == ord("5") and self.bootstrap is not None:
+            self._ask_url()
 
 
 def wrap_text(text, width):
@@ -341,6 +343,11 @@ def show_menu(window, bootstrap, address, audit, recent, approvals):
                     lines += [f"…ще {len(saved) - 9} у файлі"]
             elif menu.page == "log":
                 lines += ["[0] Назад", "Журнал (останні події згори)", *reversed(recent())]
+            elif menu.page == "token":
+                lines += ["[0] Сховати", "API X-Token"]
+                width = max(1, screen.getmaxyx()[1] - 1)
+                token = bootstrap.token
+                lines += [token[i:i + width] for i in range(0, len(token), width)]
             elif menu.page == "url":
                 width = max(1, screen.getmaxyx()[1] - 1)
                 lines += ["Базова URL сервера, як її бачить клієнт",
@@ -361,8 +368,9 @@ def show_menu(window, bootstrap, address, audit, recent, approvals):
                 lines = head + body[menu.scroll:menu.scroll + room]
             else:
                 toggle = "Вимкнути зараз" if left else "Увімкнути YOLO на 30 хвилин"
-                lines += [f"[1] {toggle}", "[2] Журнал", "[3] Bootstrap prompt",
-                          f"[4] Запам’ятані VPS ({len(approvals.saved())})", "Ctrl+C  Зупинити сервер"]
+                lines += [f"[1] {toggle}", "[2] Журнал", "[3] Показати API-токен",
+                          f"[4] Запам’ятані VPS ({len(approvals.saved())})", "[5] Bootstrap prompt",
+                          "Ctrl+C  Зупинити сервер"]
             try:
                 if prompt is not last_prompt:
                     curses.flushinp()

@@ -172,13 +172,22 @@ class MenuTests(unittest.TestCase):
         self.press("121")
         self.assertEqual(self.window.remaining(), 0)
 
-    def test_log_does_not_grant_access_and_token_page_is_gone(self):
-        self.press("21")
-        self.assertEqual(self.menu.page, "log")
-        self.press("0")
-        self.press("3")  # Without a bootstrap prompt there is nothing behind 3.
+    def test_log_and_token_do_not_grant_access(self):
+        for key, page in (("2", "log"), ("3", "token")):
+            self.press(key + "1")
+            self.assertEqual(self.menu.page, page)
+            self.press("0")
+        self.press("5")  # Without a bootstrap prompt there is nothing behind 5.
         self.assertEqual(self.menu.page, "home")
         self.assertEqual(self.window.remaining(), 0)
+
+    def test_token_and_bootstrap_are_separate_items(self):
+        self.bootstrap_menu()
+        self.press("3")
+        self.assertEqual(self.menu.page, "token")
+        self.press("0")
+        self.press("5")
+        self.assertEqual(self.menu.page, "url")
 
     def bootstrap_menu(self, copies=None, clipboard=None):
         copies = [] if copies is None else copies
@@ -190,7 +199,7 @@ class MenuTests(unittest.TestCase):
     def test_bootstrap_prompt_asks_url_every_time_and_copies(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(Path, "home", return_value=Path(tmp)):
             copies = self.bootstrap_menu()
-            self.press("3")
+            self.press("5")
             self.assertEqual(self.menu.page, "url")
             self.press("ftp://x")
             self.menu.press(10)
@@ -217,11 +226,11 @@ class MenuTests(unittest.TestCase):
             self.assertIsNone(self.menu.prompt_url)
 
             # Nothing is remembered: the next time starts with an empty field.
-            self.press("3")
+            self.press("5")
             self.assertEqual((self.menu.page, self.menu.url_input), ("url", ""))
             self.menu.press(android_console.ESC)
             self.assertEqual(self.menu.page, "home")
-            self.press("3")
+            self.press("5")
             self.press("http://10.0.0.5:8080")
             self.menu.press(10)
             self.assertIn("http://10.0.0.5:8080/skill", copies[-1])
@@ -235,7 +244,7 @@ class MenuTests(unittest.TestCase):
 
     def test_bootstrap_prompt_without_clipboard(self):
         self.bootstrap_menu(clipboard=lambda text: False)
-        self.press("3")
+        self.press("5")
         self.press("phone.example.com")
         self.menu.press(343)
         self.assertEqual(self.menu.page, "prompt")
@@ -966,15 +975,19 @@ class TerminalTests(unittest.TestCase):
                     return
             self.fail(f"{marker!r} did not appear")
 
-        press_until(b"3", "Базова URL".encode())
+        press_until(b"5", "Базова URL".encode())
         os.write(master, b"relay.example.com/\r")
         self.assertIn("Копіювати".encode(), read_until("Копіювати".encode()))
         os.write(master, b"0")
         self.assertIn("Bootstrap prompt".encode(), read_until("Bootstrap prompt".encode()))
-        os.write(master, b"3")
+        os.write(master, b"5")
         self.assertIn("Базова URL".encode(), read_until("Базова URL".encode()))
         os.write(master, b"\x1b")
         self.assertIn("Bootstrap prompt".encode(), read_until("Bootstrap prompt".encode()))
         self.assertFalse((Path(home.name) / ".config" / "termux-diagnostics" / "base_url").exists())
+        os.write(master, b"3")
+        self.assertIn(b"test-menu-only", read_until(b"test-menu-only"))
+        os.write(master, b"0")
+        self.assertIn("API-токен".encode(), read_until("API-токен".encode()))
         proc.send_signal(signal.SIGINT)
         self.assertEqual(proc.wait(timeout=4), 0)
