@@ -1,419 +1,398 @@
-﻿import base64
 import http.client
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
-from http.server import ThreadingHTTPServer
-from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from pathlib import Path
+from unittest.mock import patch
 
-import server2
-
-
-class DotEnvTests(unittest.TestCase):
-    def test_load_dotenv_sets_missing_vars_without_overwriting_existing(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            env_file = os.path.join(tmpdir, ".env")
-            with open(env_file, "w", encoding="utf-8") as fh:
-                fh.write('# comment\nTEST_SERVER2_A="hello"\nTEST_SERVER2_B=world\nINVALID_LINE\n')
-
-            with patch.dict(os.environ, {"TEST_SERVER2_B": "preset"}, clear=False):
-                os.environ.pop("TEST_SERVER2_A", None)
-                server2._load_dotenv(env_file)
-                self.assertEqual(os.environ.get("TEST_SERVER2_A"), "hello")
-                self.assertEqual(os.environ.get("TEST_SERVER2_B"), "preset")
-                os.environ.pop("TEST_SERVER2_A", None)
+import android_console
+import process_output
+import server2 as server
+import server2_android
+import windows_diagnostics
 
 
-class PayloadAndArgvTests(unittest.TestCase):
-    def test_parses_mode_and_raw_command(self):
-        req = server2.parse_command_payload(b'{"mode":"vps","cmd":"df -h"}')
-        self.assertEqual(req.mode, "vps")
-        self.assertEqual(req.cmd, "df -h")
-        self.assertIsNone(req.target)
-        self.assertIsNone(req.stdin)
+class InputTests(unittest.TestCase):
+    def test_existing_launchers_share_main(self):
+        self.assertIs(server2_android.main, server.main)
 
-    def test_parses_optional_target_stdin_and_timeout(self):
-        req = server2.parse_command_payload(
-            b'{"mode":"vps","target":"ubuntu@10.0.0.5","cmd":"bash -s","stdin":"echo hi","timeout":120}',
-            allow_timeout=True,
-        )
-        self.assertEqual(req.target, "ubuntu@10.0.0.5")
-        self.assertEqual(req.stdin, "echo hi")
-        self.assertEqual(req.timeout, 120.0)
+    def test_dotenv_preserves_existing_values(self):
+        with tempfile.TemporaryDirectory() as directory:
+            env = Path(directory) / ".env"
+            env.write_text('ONE="a"\nTWO=b\n# comment\ninvalid\n', encoding="utf-8")
+            with patch.dict(os.environ, {"TWO": "existing"}, clear=True):
+                server._load_dotenv(env)
+                self.assertEqual(dict(os.environ), {"ONE": "a", "TWO": "existing"})
 
-    def test_rejects_invalid_timeout_values(self):
-        for bad_timeout in (0, -5, 99999, "10", True):
-            body = json.dumps({"mode": "laptop", "cmd": "hostname", "timeout": bad_timeout}).encode()
-            with self.subTest(timeout=bad_timeout):
-                with self.assertRaises(ValueError):
-                    server2.parse_command_payload(body, allow_timeout=True)
+    def test_schema_encoding_and_timeouts(self):
+        for raw in (b"\xff", b"[]", b"{}", b'{"mode":1,"cmd":"id"}',
+                    b'{"mode":"local","cmd":"id","extra":0}',
+                    b'{"mode":"local","cmd":"id","stdin":1}',
+                    b'{"mode":"phone","cmd":"id","target":1}',
+                    b'{"mode":"vps","cmd":"id","timeout":6}'):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                server.parse_command_payload(raw)
+        for value in (0, True, 3601, "10", float("nan")):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                server.parse_command_payload(json.dumps(dict(mode="vps", cmd="id", timeout=value)).encode(), True)
+        req = server.parse_command_payload(b'{"mode":"vps","cmd":"uptime","timeout":1.5}', True)
+        self.assertEqual(req.timeout, 1.5)
 
-    def test_rejects_invalid_json_encoding_or_schema(self):
-        for bad_raw in (
-            b"\xff\xfe",
-            b'{"mode": "vps"',
-            b'["list_not_dict"]',
-            b'{"mode":"laptop","command":"hostname"}',
-            b'{"mode":"laptop","cmd":["hostname"]}',
-            b'{"mode":"laptop","cmd":"hostname","stdin":123}',
-            b'{"mode":"laptop","cmd":"hostname","target":123}',
-            b'{"mode":"vps","cmd":"hostname","timeout":60}',
-        ):
-            with self.subTest(raw=bad_raw):
-                with self.assertRaises(ValueError):
-                    server2.parse_command_payload(bad_raw, allow_timeout=False)
-
-    def test_ssh_command_is_passed_through_verbatim(self):
-        argv = server2.build_ssh_argv(
-            "df -h",
-            r"C:\Windows\System32\OpenSSH\ssh.exe",
-            "root@vps.example",
-        )
-        self.assertEqual(argv[-1], "df -h")
-        self.assertEqual(argv[-2], "root@vps.example")
-        self.assertIn("BatchMode=yes", argv)
-
-    def test_laptop_command_uses_encoded_command_preserving_quotes(self):
-        command = 'Get-Process | Where-Object { $_.Name -eq "python" }'
-        argv = server2.build_laptop_argv(command, "powershell.exe")
-        self.assertEqual(argv[0], "powershell.exe")
-        self.assertEqual(argv[-2], "-EncodedCommand")
-        decoded = base64.b64decode(argv[-1]).decode("utf-16le")
-        self.assertIn(command, decoded)
-        self.assertIn("$LASTEXITCODE", decoded)
-
-
-class CopilotRulesAndAccessTests(unittest.TestCase):
-    def setUp(self):
-        server2.YoloState.disable()
-
-    def tearDown(self):
-        server2.YoloState.disable()
-
-    def test_exact_commands_whitespace_and_safe_paths(self):
-        token = server2.SECRET_TOKEN
-        self.assertTrue(server2.AccessPolicy.has_access(token, ("laptop", "hostname")))
-        self.assertTrue(server2.AccessPolicy.has_access(token, ("laptop", "  hostname  ")))
-        self.assertTrue(server2.AccessPolicy.has_access(token, ("vps", "uptime")))
-        self.assertTrue(
-            server2.AccessPolicy.has_access(token, ("vps", "cat /var/run/reboot-required"))
-        )
-        self.assertFalse(server2.AccessPolicy.has_access(token, ("laptop", "")))
-        self.assertFalse(server2.AccessPolicy.has_access(token, ("laptop", "hostname -f")))
-
-    def test_wildcard_literal_brackets_and_block_chaining(self):
-        token = server2.SECRET_TOKEN
-        self.assertTrue(server2.AccessPolicy.has_access(token, ("vps", "df -h")))
-        self.assertTrue(server2.AccessPolicy.has_access(token, ("vps", "df -Th /var")))
-        with patch.object(server2.AccessPolicy, "COMMAND_RULES", {"echo [a-z]*": True}):
-            self.assertTrue(server2.AccessPolicy.has_access(token, ("vps", "echo [a-z]123")))
-            self.assertFalse(server2.AccessPolicy.has_access(token, ("vps", "echo b123")))
-
-        for injected in (
-            "df -h && whoami",
-            "df -h; id",
-            "df -h | grep sda",
-            "df -h > /tmp/out",
-            "df $(whoami)",
-            "df -h\nwhoami",
-            "df -h\r\nwhoami",
-        ):
-            with self.subTest(cmd=injected):
-                self.assertFalse(server2.AccessPolicy.has_access(token, ("vps", injected)))
-
-    def test_windows_exe_path_extraction_and_deny_precedence(self):
-        token = server2.SECRET_TOKEN
-        self.assertEqual(
-            server2.AccessPolicy._extract_executable_name(r'"C:\Windows\System32\shutdown.exe" /s'),
-            "shutdown.exe",
-        )
-        custom_rules = {
-            "Get-Process *": True,
-            r"/\bStop-Computer\b/i": False,
-        }
-        with patch.object(server2.AccessPolicy, "COMMAND_RULES", custom_rules):
-            self.assertTrue(server2.AccessPolicy.has_access(token, ("laptop", "Get-Process python")))
-            self.assertFalse(
-                server2.AccessPolicy.has_access(token, ("laptop", "Get-Process Stop-Computer"))
-            )
-
-    def test_stdin_blocked_without_yolo(self):
-        token = server2.SECRET_TOKEN
-        self.assertFalse(
-            server2.AccessPolicy.has_access(token, ("vps", "hostname"), has_stdin=True)
-        )
-        server2.YoloState.enable(1800)
-        self.assertTrue(
-            server2.AccessPolicy.has_access(token, ("vps", "bash -s"), has_stdin=True)
-        )
-
-    def test_target_resolution_and_yolo_override(self):
-        with patch.dict(os.environ, {"VPS_HOST": "10.0.0.1", "VPS_USER": "admin"}):
-            self.assertEqual(server2.resolve_ssh_target(), "admin@10.0.0.1")
-            with self.assertRaises(PermissionError):
-                server2.resolve_ssh_target("root@192.168.1.99")
+    def test_configured_ssh_identity(self):
+        with patch.dict(os.environ, {"VPS_USER": "operator", "VPS_HOST": "box"}), \
+                patch.object(server, "ALLOWED_VPS_HOSTS", {"backup"}):
+            self.assertEqual(server.resolve_ssh_target(), "operator@box")
+            self.assertEqual(server.resolve_ssh_target("backup"), "operator@backup")
+            for bad in ("owner@box", "third"):
+                with self.assertRaises(PermissionError):
+                    server.resolve_ssh_target(bad)
             with self.assertRaises(ValueError):
-                server2.resolve_ssh_target("bad..host")
-            with self.assertRaises(ValueError):
-                server2.resolve_ssh_target("BAD USER@10.0.0.1")
+                server.resolve_ssh_target("bad..host")
 
-            server2.YoloState.enable(1800)
-            self.assertEqual(
-                server2.resolve_ssh_target("ubuntu@192.168.1.99"),
-                "ubuntu@192.168.1.99",
-            )
+    def test_windows_catalog_and_trusted_binary(self):
+        with patch.object(server, "IS_ANDROID", False), patch.object(os, "name", "nt"):
+            self.assertTrue(server.allowed("laptop", "Get-Volume"))
+            self.assertFalse(server.allowed("phone", "hostname"))
+            self.assertFalse(server.allowed("local", "cat /proc/meminfo"))
+        with patch.dict(os.environ, {"SystemRoot": "root"}):
+            self.assertEqual(Path(windows_diagnostics.executable("ssh")).parts[-2:], ("OpenSSH", "ssh.exe"))
+
+    def test_tokens(self):
+        for token in ("", None, "é", "wrong"):
+            self.assertFalse(server.token_matches(token, "correct"))
+        self.assertTrue(server.token_matches("correct", "correct"))
 
 
-class RunActionExecutionTests(unittest.TestCase):
+class MenuTests(unittest.TestCase):
     def setUp(self):
-        server2.YoloState.disable()
+        self.now = 4000
+        self.window = android_console.LocalWindow(lambda: self.now)
+        self.events = []
+        self.menu = android_console.Menu(self.window, self.events.append)
 
-    def tearDown(self):
-        server2.YoloState.disable()
+    def press(self, keys):
+        for key in keys:
+            self.menu.press(ord(key))
 
-    def test_run_action_rejects_disallowed_command(self):
-        res = server2.run_action("laptop", "whoami /all")
-        self.assertFalse(res["ok"])
-        self.assertTrue(res.get("spawn_failed"))
+    def test_confirmation_expiry_and_manual_revoke(self):
+        self.press("11x")
+        self.assertEqual(self.menu.page, "confirm")
+        self.assertEqual(self.window.remaining(), 0)
+        self.press("0")
+        self.assertEqual(self.menu.page, "home")
+        self.press("12")
+        self.assertEqual(self.window.remaining(), 1800)
+        self.now += 1799.5
+        self.assertEqual(self.window.remaining(), 1)
+        self.now += 0.5
+        self.assertEqual(self.window.remaining(), 0)
+        self.press("121")
+        self.assertEqual(self.window.remaining(), 0)
 
-    def test_run_action_missing_executable_sets_spawn_failed(self):
-        with patch("server2.shutil.which", return_value=None):
-            res = server2.run_action("vps", "hostname", target="root@10.0.0.1")
-            self.assertFalse(res["ok"])
-            self.assertTrue(res.get("spawn_failed"))
-
-    def test_run_action_success_and_output_truncation(self):
-        huge_stdout = "A" * (server2.MAX_OUTPUT_CHARS + 500)
-        fake_proc = MagicMock()
-        fake_proc.returncode = 0
-        fake_proc.communicate.return_value = (huge_stdout, "")
-
-        with patch("server2.shutil.which", return_value="/usr/bin/ssh"), patch(
-            "server2.subprocess.Popen", return_value=fake_proc
-        ):
-            res = server2.run_action("vps", "hostname", target="root@10.0.0.1")
-
-        self.assertTrue(res["ok"])
-        self.assertEqual(res["returncode"], 0)
-        self.assertFalse(res["timed_out"])
-        self.assertIn("truncated 500 chars", res["stdout"])
-
-    def test_run_action_real_subprocess_execution(self):
-        server2.YoloState.enable(1800)
-        with patch("server2.shutil.which", return_value=sys.executable), patch(
-            "server2.build_laptop_argv",
-            return_value=[sys.executable, "-c", "import sys; print('real_ok'); sys.exit(3)"],
-        ):
-            res = server2.run_action("laptop", "ignored")
-
-        self.assertFalse(res["ok"])
-        self.assertEqual(res["returncode"], 3)
-        self.assertEqual(res["stdout"].strip(), "real_ok")
-        self.assertFalse(res["timed_out"])
-
-    def test_run_action_timeout_kills_process_tree(self):
-        fake_proc = MagicMock()
-        fake_proc.pid = 4242
-        fake_proc.returncode = -9
-        fake_proc.poll.return_value = None
-        timeout_exc = subprocess.TimeoutExpired(cmd="ssh", timeout=1, output="partial", stderr="err")
-        fake_proc.communicate.side_effect = [timeout_exc, ("partial", "err")]
-
-        with patch("server2.shutil.which", return_value="/usr/bin/ssh"), patch(
-            "server2.subprocess.Popen", return_value=fake_proc
-        ), patch("server2._kill_process_tree", return_value=None) as kill_mock:
-            res = server2.run_action("vps", "hostname", target="root@10.0.0.1", timeout_seconds=1)
-
-        kill_mock.assert_called_once_with(fake_proc)
-        self.assertFalse(res["ok"])
-        self.assertTrue(res["timed_out"])
+    def test_log_and_token_do_not_grant_access(self):
+        for key, page in (("2", "log"), ("3", "token")):
+            self.press(key + "1")
+            self.assertEqual(self.menu.page, page)
+            self.press("0")
+        self.assertEqual(self.window.remaining(), 0)
 
 
-class SkillDocTests(unittest.TestCase):
-    def setUp(self):
-        server2.YoloState.disable()
+class ProcessTests(unittest.TestCase):
+    def run_probe(self, script, **kwargs):
+        # Only the test fixture supplies a Python command, outside the API catalog.
+        with patch.object(server, "IS_ANDROID", True), patch.dict(server.android_diagnostics.COMMANDS, {
+            "fixture": (Path(sys.executable).name, "-c", script)
+        }), patch.object(server.sys, "base_prefix", str(Path(sys.executable).parent.parent)):
+            if os.name == "nt":
+                with patch.object(windows_diagnostics, "executable", return_value=sys.executable):
+                    return server.run_action("phone", "fixture", **kwargs)
+            return server.run_action("phone", "fixture", **kwargs)
 
-    def tearDown(self):
-        server2.YoloState.disable()
+    def test_output_limits_and_exit_code(self):
+        with patch.object(server, "MAX_OUTPUT_BYTES", 100):
+            result = self.run_probe("import sys; sys.stdout.write('a'*302000); sys.stderr.write('b'*402000); sys.exit(3)")
+        self.assertEqual(result["returncode"], 3)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["stdout"], "a" * 100 + "\n...[truncated 301900 bytes]")
+        self.assertEqual(result["stderr"], "b" * 100 + "\n...[truncated 401900 bytes]")
 
-    def test_skill_doc_reflects_rules_and_yolo_banner(self):
-        handler = SimpleNamespace()
-        doc_normal = server2.ApiHandler.build_skill_doc(handler)
-        self.assertIn(server2.AccessPolicy.print_accees_doc(), doc_normal)
-        self.assertIn('`"df *"`: `allow`', doc_normal)
-        self.assertNotIn("YOLO MODE ACTIVE", doc_normal)
+    def test_timeout_and_inherited_pipes_are_bounded(self):
+        # The second parent exits immediately while its child still has both pipes.
+        for script in ("import time; time.sleep(8)",
+                       "import subprocess,sys; subprocess.Popen([sys.executable,'-c','import time; time.sleep(5)'], stdout=sys.stdout, stderr=sys.stderr)"):
+            with self.subTest(script=script):
+                started = time.monotonic()
+                result = self.run_probe(script, timeout_seconds=0.5)
+                self.assertTrue(result["timed_out"])
+                self.assertLess(time.monotonic() - started, 4.5)
 
-        server2.YoloState.enable(1800)
-        doc_yolo = server2.ApiHandler.build_skill_doc(handler)
-        self.assertIn("YOLO MODE ACTIVE", doc_yolo)
+    def test_read_failure_reports_error_and_cleans_up(self):
+        with patch.object(process_output, "read_available", side_effect=OSError):
+            result = self.run_probe("import time; time.sleep(5)")
+        self.assertFalse(result["ok"])
+        self.assertIn("output", result["error"])
+
+    def test_revocation_interrupts_running_extended_command(self):
+        ready = threading.Event()
+        previous = process_output.read_available
+        window = android_console.LocalWindow()
+        window.enable()
+
+        def observe(fd):
+            ready.set()
+            return previous(fd)
+
+        # Only the test's synthetic catalog entry can start this fixture.
+        original = server.android_diagnostics.EXTENDED_COMMANDS
+        with patch.object(server, "WINDOW", window), patch.dict(original, {"fixture": ()}), \
+                patch.object(process_output, "read_available", observe):
+            result = {}
+            def run():
+                with patch.dict(original, {"fixture": (Path(sys.executable).name, "-c", "import time; time.sleep(20)")}):
+                    result.update(self.run_probe("unused", lease=window.lease()))
+            thread = threading.Thread(target=run)
+            thread.start()
+            try:
+                self.assertTrue(ready.wait(3))
+                window.disable()
+                window.enable()
+            finally:
+                thread.join(3)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(result.get("error"), "Permission expired")
+
+    @unittest.skipUnless(os.name == "nt", "Windows PowerShell integration")
+    def test_powershell_unicode(self):
+        cmd = windows_diagnostics.powershell("[char]0x0416")
+        with patch.dict(windows_diagnostics.COMMANDS, {"fixture": cmd}):
+            result = server.run_action("laptop", "fixture")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["stdout"].strip(), "Ж")
+
+    def test_missing_program(self):
+        with patch.object(server, "IS_ANDROID", True), patch.object(subprocess, "Popen", side_effect=FileNotFoundError):
+            self.assertTrue(server.run_action("phone", "id")["spawn_failed"])
 
 
-class HttpIntegrationTests(unittest.TestCase):
+    def test_shutdown_interrupts_running_probe(self):
+        ready = threading.Event()
+        previous_read = process_output.read_available
+
+        def observe(fd):
+            ready.set()
+            return previous_read(fd)
+
+        result = {}
+        state = server.RunnerState()
+        with patch.object(server, "RUNNERS", state), patch.object(process_output, "read_available", observe):
+            thread = threading.Thread(target=lambda: result.update(self.run_probe("import time; time.sleep(20)")))
+            thread.start()
+            try:
+                self.assertTrue(ready.wait(3))
+            finally:
+                state.shutdown()
+                thread.join(3)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(result["error"], "Server stopping")
+            self.assertEqual(state.active, 0)
+
+
+class HttpTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server2.ApiHandler)
-        cls.port = cls.httpd.server_address[1]
-        cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
-        cls.thread.start()
+        cls.httpd = server.DiagnosticServer(("127.0.0.1", 0), server.ApiHandler)
+        cls.port = cls.httpd.server_port
+        cls.worker = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
+        cls.worker.start()
 
     @classmethod
     def tearDownClass(cls):
         cls.httpd.shutdown()
         cls.httpd.server_close()
+        cls.worker.join()
 
     def setUp(self):
-        server2.YoloState.disable()
-        server2.JobManager.clear()
+        server.JobManager.clear()
+        server.WINDOW.disable()
+        android = patch.object(server, "IS_ANDROID", True)
+        android.start()
+        self.addCleanup(android.stop)
+        self.addCleanup(server.WINDOW.disable)
 
-    def tearDown(self):
-        server2.YoloState.disable()
-        server2.JobManager.clear()
-
-    def _request(self, method, path, body=None, headers=None):
-        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+    def request(self, method, path, body=None, token=server.SECRET_TOKEN):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=4)
         try:
-            conn.request(method, path, body=body, headers=headers or {})
-            resp = conn.getresponse()
-            raw = resp.read().decode("utf-8")
-            return resp.status, raw
+            headers = {"X-Token": token} if token else {}
+            conn.request(method, path, body=body, headers=headers)
+            response = conn.getresponse()
+            raw = response.read().decode()
+            return response.status, raw if path == "/skill" else json.loads(raw)
         finally:
             conn.close()
 
-    def test_health_skill_and_error_codes(self):
-        status, raw = self._request("GET", "/health")
-        self.assertEqual(status, 200)
-        data = json.loads(raw)
-        self.assertTrue(data["ok"])
-        self.assertIn("vps_configured", data)
+    def test_routes_and_credentials(self):
+        self.assertEqual(self.request("GET", "/health", token=None)[0], 200)
+        for token in (None, "wrong", "é"):
+            self.assertEqual(self.request("GET", "/skill", token=token)[0], 403)
+        self.assertIn("## Endpoints", self.request("GET", "/skill")[1])
+        for method in ("GET", "POST", "DELETE"):
+            self.assertEqual(self.request(method, "/admin/yolo")[0], 404)
+        self.assertFalse(server.remaining())
 
-        status, _ = self._request("GET", "/skill")
-        self.assertEqual(status, 403)
+    def test_live_menu_permission_changes(self):
+        menu = android_console.Menu(server.WINDOW, lambda message: None)
+        data = json.dumps(dict(mode="phone", cmd="cat /proc/meminfo"))
+        with patch.object(server, "run_action", return_value={"ok": True}) as run:
+            menu.press(ord("1"))
+            self.assertEqual(self.request("POST", "/ask", data)[0], 403)
+            self.assertEqual(self.request("GET", "/health")[0], 200)
+            menu.press(ord("2"))
+            self.assertEqual(self.request("POST", "/ask", data)[0], 200)
+            for request in (dict(mode="phone", cmd="id", stdin=""),
+                            dict(mode="vps", cmd="cat /proc/meminfo"),
+                            dict(mode="local", cmd="hostname", target="server"),
+                            dict(mode="phone", cmd="hostname; id")):
+                self.assertEqual(self.request("POST", "/jobs", json.dumps(request))[0], 403)
+            menu.press(ord("1"))
+            self.assertEqual(self.request("POST", "/ask", data)[0], 403)
+            run.assert_called_once()
 
-        status, raw = self._request("GET", "/skill", headers={"X-Token": server2.SECRET_TOKEN})
-        self.assertEqual(status, 200)
-        self.assertIn("## Endpoints", raw)
+    def test_invalid_framing_has_no_side_effect(self):
+        data = b'{"mode":"phone","cmd":"id"}'
+        for framing in (f"Content-Length: {len(data)+1}", "Transfer-Encoding: chunked",
+                        f"Content-Length: {len(data)}\r\nContent-Length: {len(data)}"):
+            with self.subTest(framing=framing), patch.object(server, "run_action") as run:
+                with socket.create_connection(("127.0.0.1", self.port), timeout=3) as sock:
+                    sock.sendall((f"POST /ask HTTP/1.0\r\nX-Token: {server.SECRET_TOKEN}\r\n"
+                                  f"{framing}\r\n\r\n").encode() + data)
+                    sock.shutdown(socket.SHUT_WR)
+                    self.assertIn(b" 400 ", sock.recv(256))
+                run.assert_not_called()
+        self.assertEqual(self.request("POST", "/ask", b"x" * (server.MAX_BODY_BYTES + 1))[0], 413)
 
-        status, _ = self._request("GET", "/unknown", headers={"X-Token": server2.SECRET_TOKEN})
-        self.assertEqual(status, 404)
+    def wait_done(self, job_id):
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            status, job = self.request("GET", f"/jobs/{job_id}")
+            self.assertEqual(status, 200)
+            if job["status"] != "running":
+                return job
+            time.sleep(0.01)
+        self.fail("Job remained running")
 
-        status, _ = self._request(
-            "POST",
-            "/ask",
-            body=b"x" * (server2.MAX_BODY_BYTES + 10),
-            headers={"X-Token": server2.SECRET_TOKEN},
-        )
-        self.assertEqual(status, 413)
+    def test_job_cancel_before_completion(self):
+        entered, finish = threading.Event(), threading.Event()
 
-    def test_yolo_admin_lifecycle_and_security(self):
-        status, _ = self._request(
-            "POST",
-            "/admin/yolo",
-            headers={"X-Token": server2.SECRET_TOKEN, "X-Admin-Token": server2.SECRET_TOKEN},
-        )
-        self.assertEqual(status, 403)
+        def run(*args, **kwargs):
+            entered.set()
+            finish.wait(3)
+            return {"ok": True}
 
-        admin_h = {"X-Admin-Token": server2.ADMIN_TOKEN}
-        status, raw = self._request("POST", "/admin/yolo", headers=admin_h)
-        self.assertEqual(status, 200)
-        self.assertTrue(json.loads(raw)["yolo"])
-
-        status, raw = self._request("GET", "/admin/yolo", headers=admin_h)
-        self.assertEqual(status, 200)
-        self.assertGreater(json.loads(raw)["remaining_seconds"], 1700)
-
-        status, raw = self._request("DELETE", "/admin/yolo", headers=admin_h)
-        self.assertEqual(status, 200)
-        self.assertFalse(json.loads(raw)["yolo"])
-
-    def test_nonzero_exit_code_returns_http_200_with_ok_false(self):
-        client_headers = {
-            "X-Token": server2.SECRET_TOKEN,
-            "Content-Type": "application/json",
-        }
-        payload = json.dumps({"mode": "laptop", "cmd": "hostname"}).encode("utf-8")
-        fake_failed_cmd = {
-            "ok": False,
-            "returncode": 2,
-            "stdout": "",
-            "stderr": "some warning",
-            "timed_out": False,
-            "duration_ms": 15,
-        }
-        with patch("server2.run_action", return_value=fake_failed_cmd):
-            status, raw = self._request("POST", "/ask", body=payload, headers=client_headers)
-
-        self.assertEqual(status, 200)
-        data = json.loads(raw)
-        self.assertFalse(data["ok"])
-        self.assertEqual(data["returncode"], 2)
-
-    def test_busy_returns_409_when_all_slots_taken(self):
-        client_headers = {
-            "X-Token": server2.SECRET_TOKEN,
-            "Content-Type": "application/json",
-        }
-        payload = json.dumps({"mode": "laptop", "cmd": "hostname"}).encode("utf-8")
-        for _ in range(server2.MAX_CONCURRENT_COMMANDS):
-            server2.COMMAND_SLOTS.acquire()
-        try:
-            status, raw = self._request("POST", "/ask", body=payload, headers=client_headers)
-            self.assertEqual(status, 409)
-            self.assertEqual(json.loads(raw)["error"], "Busy")
-        finally:
-            for _ in range(server2.MAX_CONCURRENT_COMMANDS):
-                server2.COMMAND_SLOTS.release()
-
-    def test_background_job_list_lifecycle_and_cancellation(self):
-        client_headers = {
-            "X-Token": server2.SECRET_TOKEN,
-            "Content-Type": "application/json",
-        }
-        payload = json.dumps({"mode": "laptop", "cmd": "hostname", "timeout": 60}).encode("utf-8")
-
-        def slow_action(*args, **kwargs):
-            time.sleep(0.05)
-            return {
-                "ok": True,
-                "returncode": 0,
-                "stdout": "my-pc\r\n",
-                "stderr": "",
-                "timed_out": False,
-                "duration_ms": 50,
-            }
-
-        with patch("server2.run_action", side_effect=slow_action):
-            status, raw = self._request("POST", "/jobs", body=payload, headers=client_headers)
+        with patch.object(server, "run_action", side_effect=run):
+            status, ack = self.request("POST", "/jobs", '{"mode":"phone","cmd":"id"}')
             self.assertEqual(status, 202)
-            job_id = json.loads(raw)["job_id"]
+            job_id = ack["job_id"]
+            self.assertTrue(entered.wait(2))
+            self.assertEqual(self.request("GET", "/jobs")[1]["jobs"][0]["id"], job_id)
+            try:
+                self.assertEqual(self.request("DELETE", f"/jobs/{job_id}")[0], 200)
+            finally:
+                finish.set()
+            job = self.wait_done(job_id)
+            self.assertEqual(job["status"], "cancelled")
+            self.assertFalse(job["result"]["ok"])
 
-            status, raw = self._request("GET", "/jobs", headers=client_headers)
-            self.assertEqual(status, 200)
-            jobs_list = json.loads(raw)["jobs"]
-            self.assertEqual(len(jobs_list), 1)
-            self.assertEqual(jobs_list[0]["id"], job_id)
+    def test_execution_exception_sync_and_async(self):
+        body = '{"mode":"phone","cmd":"id"}'
+        with patch.object(server, "run_action", side_effect=RuntimeError):
+            self.assertEqual(self.request("POST", "/ask", body)[0], 500)
+            status, ack = self.request("POST", "/jobs", body)
+            self.assertEqual(status, 202)
+            job = self.wait_done(ack["job_id"])
+        self.assertFalse(job["result"]["ok"])
+        finished = self.request("DELETE", "/jobs/" + job["id"])[1]
+        self.assertEqual(finished["status"], "done")
+        with patch.object(server.time, "monotonic", return_value=time.monotonic() + 100):
+            self.assertEqual(server.JobManager.get_job(job["id"])["elapsed_seconds"], job["elapsed_seconds"])
 
-            for _ in range(25):
-                status, raw = self._request("GET", f"/jobs/{job_id}", headers=client_headers)
-                self.assertEqual(status, 200)
-                job_data = json.loads(raw)
-                if job_data["status"] == "done":
-                    break
-                time.sleep(0.02)
-
-            self.assertEqual(job_data["status"], "done")
-            self.assertEqual(job_data["result"]["stdout"], "my-pc\r\n")
-
-            status, _ = self._request("DELETE", f"/jobs/{job_id}", headers=client_headers)
-            self.assertEqual(status, 200)
-            status, _ = self._request("GET", "/jobs/nonexistent_id", headers=client_headers)
-            self.assertEqual(status, 404)
+    def test_sync_nonzero_spawn_error_and_busy(self):
+        body = '{"mode":"phone","cmd":"id"}'
+        for result, expected in (({"ok": False, "returncode": 2}, 200), ({"spawn_failed": True}, 502)):
+            with patch.object(server, "run_action", return_value=result):
+                self.assertEqual(self.request("POST", "/ask", body)[0], expected)
+        with patch.object(server, "COMMAND_SLOTS", threading.BoundedSemaphore(0)):
+            for route in ("/ask", "/jobs"):
+                self.assertEqual(self.request("POST", route, body)[0], 409)
+        self.assertEqual(self.request("GET", "/jobs/missing")[0], 404)
 
 
-if __name__ == "__main__":
-    unittest.main()
+@unittest.skipUnless(os.name == "posix", "Unix PTY integration")
+class TerminalTests(unittest.TestCase):
+    def test_owner_menu_does_not_block_http_and_handles_resize(self):
+        import fcntl
+        import pty
+        import re
+        import select
+        import signal
+        import struct
+        import termios
+
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        def resize(height, width):
+            fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", height, width, 0, 0))
+
+        resize(18, 60)
+        env = dict(os.environ, TERMUX_VERSION="test", TERM="xterm-256color",
+                   PORT="0", RELAY_API_TOKEN="test-menu-only")
+        try:
+            proc = subprocess.Popen([sys.executable, server2_android.__file__], env=env,
+                                    stdin=slave, stdout=slave, stderr=slave)
+        finally:
+            os.close(slave)
+        def stop():
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=3)
+        self.addCleanup(stop)
+        log = b""
+        address = None
+        deadline = time.monotonic() + 6
+        while not address and time.monotonic() < deadline:
+            if select.select([master], [], [], 0.1)[0]:
+                log += os.read(master, 8192)
+                address = re.search(rb"127\.0\.0\.1:(\d+)\D", log)
+        self.assertIsNotNone(address, log)
+        port = int(address.group(1))
+        self.assertNotIn(b"test-menu-only", log)
+
+        def expect_health(enabled):
+            until = time.monotonic() + 4
+            while time.monotonic() < until:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1)
+                try:
+                    conn.request("GET", "/health")
+                    if json.loads(conn.getresponse().read())["yolo_active"] == enabled:
+                        return
+                finally:
+                    conn.close()
+                time.sleep(0.01)
+            self.fail(f"Menu did not set yolo_active={enabled}")
+        os.write(master, b"1")
+        expect_health(False)
+        resize(2, 1)
+        proc.send_signal(signal.SIGWINCH)
+        resize(16, 45)
+        proc.send_signal(signal.SIGWINCH)
+        os.write(master, b"2")
+        expect_health(True)
+        os.write(master, b"1")
+        expect_health(False)
+        proc.send_signal(signal.SIGINT)
+        self.assertEqual(proc.wait(timeout=4), 0)

@@ -1,4 +1,3 @@
-import base64
 import hmac
 import json
 import os
@@ -8,11 +7,21 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
 import threading
 import time
 import uuid
+from collections import deque
+from contextlib import contextmanager
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import android_diagnostics
+import windows_diagnostics
+from android_console import LocalWindow
+from process_output import collect
+
 
 
 def _load_dotenv(env_path=None):
@@ -37,30 +46,79 @@ def _load_dotenv(env_path=None):
 
 _load_dotenv()
 
-SECRET_TOKEN = secrets.token_urlsafe(32)
-ADMIN_TOKEN = secrets.token_urlsafe(32)
+_configured_token = os.environ.pop("RELAY_API_TOKEN", "")
+SECRET_TOKEN = _configured_token or secrets.token_urlsafe(32)
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("PORT", "8080"))
-SKILL_PATH = "/skill"
-ASK_PATH = "/ask"
-JOBS_PATH = "/jobs"
-YOLO_PATH = "/admin/yolo"
-
-YOLO_DURATION_SECONDS = 30 * 60
-SOCKET_IO_TIMEOUT_SECONDS = 10.0
-MAX_BODY_BYTES = 65536
-MAX_OUTPUT_CHARS = 256_000
+SKILL_PATH, ASK_PATH, JOBS_PATH = "/skill", "/ask", "/jobs"
+SOCKET_IO_TIMEOUT_SECONDS = 10
 COMMAND_TIMEOUT_SECONDS = 15
 MAX_JOB_TIMEOUT_SECONDS = 3600
+MAX_BODY_BYTES = 65536
+MAX_OUTPUT_BYTES = 256_000
 MAX_CONCURRENT_COMMANDS = 4
 MAX_STORED_JOBS = 50
-
 COMMAND_SLOTS = threading.BoundedSemaphore(MAX_CONCURRENT_COMMANDS)
-_HOST_PATTERN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?\Z")
-_USER_PATTERN = re.compile(r"[a-z_][a-z0-9_-]{0,31}\Z")
-_JOB_ID_PATTERN = re.compile(r"[a-f0-9]{12}\Z")
-_REGEX_RULE_PATTERN = re.compile(r"^/(.+)/([ims]*)$")
-_SHELL_CHAIN_OPERATORS = re.compile(r"(?:&&|\|\||;|\||`|\$\(|>|<|\r|\n)")
+_HOST_PATTERN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?")
+_USER_PATTERN = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
+_JOB_ID_PATTERN = re.compile(r"[a-f0-9]{12}")
+ALLOWED_VPS_HOSTS = {h.strip() for h in os.environ.get("ALLOWED_VPS_HOSTS", "").split(",") if h.strip()}
+IS_ANDROID = sys.platform == "android" or hasattr(sys, "getandroidapilevel") or (
+    os.name == "posix" and bool(os.environ.get("TERMUX_VERSION") or
+                                "/com.termux/" in os.environ.get("PREFIX", ""))
+)
+WINDOW = LocalWindow()
+_LOG = deque(maxlen=80)
+_LOG_LOCK = threading.Lock()
+VPS_COMMANDS = frozenset({
+    "hostname", "whoami", "id", "uptime", "df -h", "df -Th /var", "free -h",
+    "cat /var/run/reboot-required", "uname -a",
+})
+
+
+def token_matches(candidate, expected):
+    return (
+        isinstance(candidate, str)
+        and bool(candidate)
+        and candidate.isascii()
+        and hmac.compare_digest(candidate, expected)
+    )
+
+
+def audit(message):
+    with _LOG_LOCK:
+        _LOG.append(time.strftime("%H:%M:%S ") + message)
+
+
+def recent_events():
+    with _LOG_LOCK:
+        return list(_LOG)
+
+
+def remaining():
+    return WINDOW.remaining() if IS_ANDROID else 0
+
+
+def local_modes():
+    if IS_ANDROID:
+        return {"phone", "local", "laptop"}
+    return {"local", "laptop"} if os.name == "nt" else set()
+
+
+def local_catalog():
+    if IS_ANDROID:
+        if remaining():
+            return android_diagnostics.COMMANDS | android_diagnostics.EXTENDED_COMMANDS
+        return android_diagnostics.COMMANDS
+    return windows_diagnostics.COMMANDS if os.name == "nt" else {}
+
+
+def allowed(mode, cmd, stdin=None):
+    if stdin is not None:
+        return False
+    if mode == "vps":
+        return cmd.strip(" ") in VPS_COMMANDS
+    return mode in local_modes() and cmd.strip(" ") in local_catalog()
 
 
 @dataclass(frozen=True)
@@ -72,205 +130,33 @@ class CommandRequest:
     timeout: float = COMMAND_TIMEOUT_SECONDS
 
 
-class YoloState:
-    _lock = threading.Lock()
-    _expires_at = 0.0
-
-    @classmethod
-    def enable(cls, duration_seconds=YOLO_DURATION_SECONDS):
-        with cls._lock:
-            cls._expires_at = time.monotonic() + duration_seconds
-            return cls._expires_at
-
-    @classmethod
-    def disable(cls):
-        with cls._lock:
-            cls._expires_at = 0.0
-
-    @classmethod
-    def is_active(cls):
-        with cls._lock:
-            if cls._expires_at <= 0:
-                return False
-            if time.monotonic() >= cls._expires_at:
-                cls._expires_at = 0.0
-                return False
-            return True
-
-    @classmethod
-    def remaining_seconds(cls):
-        with cls._lock:
-            rem = cls._expires_at - time.monotonic()
-            return max(0, int(rem))
-
-
-class AccessPolicy:
-    ALLOWED_MODES = {"vps", "laptop"}
-
-    ALLOWED_VPS_HOSTS = {
-        h.strip()
-        for h in os.environ.get("ALLOWED_VPS_HOSTS", "").split(",")
-        if h.strip()
-    }
-
-    COMMAND_RULES = {
-        "hostname": True,
-        "id": True,
-        "uptime": True,
-        "whoami": True,
-        "df *": True,
-        "free *": True,
-        "cat /var/run/reboot-required": True,
-        "Get-Process *": True,
-        "Get-Volume *": True,
-        r"/^git\s+(status|log|diff)(\s+[\w./-]+)*$/": True,
-        r"/^(rm|del|format|shutdown|reboot|mkfs|dd|Remove-Item|Stop-Computer)(\.exe)?$/i": False,
-        r"/(-EncodedCommand|-enc\b)/i": False,
-    }
-
-    @staticmethod
-    def _wildcard_to_regex(pattern_str):
-        parts = []
-        for ch in pattern_str:
-            if ch == "*":
-                parts.append(".*")
-            elif ch == "?":
-                parts.append(".")
-            else:
-                parts.append(re.escape(ch))
-        return re.compile("^" + "".join(parts) + r"\Z")
-
-    @classmethod
-    def _compile_rule(cls, pattern_str):
-        regex_match = _REGEX_RULE_PATTERN.match(pattern_str)
-        if regex_match:
-            body, raw_flags = regex_match.groups()
-            flags = 0
-            if "i" in raw_flags:
-                flags |= re.IGNORECASE
-            if "m" in raw_flags:
-                flags |= re.MULTILINE
-            if "s" in raw_flags:
-                flags |= re.DOTALL
-            return ("regex", re.compile(body, flags))
-
-        if "*" in pattern_str or "?" in pattern_str:
-            return ("wildcard", cls._wildcard_to_regex(pattern_str))
-
-        return ("literal", pattern_str)
-
-    @staticmethod
-    def _extract_executable_name(cmd):
-        stripped = cmd.strip()
-        if not stripped:
-            return ""
-        if stripped[0] in ('"', "'"):
-            quote = stripped[0]
-            end = stripped.find(quote, 1)
-            first_token = stripped[1:end] if end != -1 else stripped[1:]
-        else:
-            first_token = stripped.split(None, 1)[0]
-        normalized = first_token.replace("\\", "/")
-        return normalized.rsplit("/", 1)[-1]
-
-    @classmethod
-    def _matches_rule(cls, rule_key, cmd, is_allow_rule):
-        kind, compiled = cls._compile_rule(rule_key)
-        if kind == "regex":
-            if not is_allow_rule and compiled.pattern.startswith("^") and compiled.pattern.endswith("$"):
-                exe = cls._extract_executable_name(cmd)
-                return bool(compiled.search(exe))
-            return bool(compiled.search(cmd))
-        if kind == "wildcard":
-            if _SHELL_CHAIN_OPERATORS.search(cmd):
-                return False
-            return bool(compiled.match(cmd))
-        return cmd == compiled
-
-    @classmethod
-    def is_command_allowed(cls, cmd, has_stdin=False):
-        if YoloState.is_active():
-            return True
-
-        if has_stdin:
-            return False
-
-        normalized_cmd = cmd.strip()
-        if not normalized_cmd or "\n" in normalized_cmd or "\r" in normalized_cmd:
-            return False
-
-        matched_allow = False
-        for rule_key, is_allowed in cls.COMMAND_RULES.items():
-            if cls._matches_rule(rule_key, normalized_cmd, is_allow_rule=is_allowed):
-                if not is_allowed:
-                    return False
-                matched_allow = True
-        return matched_allow
-
-    @classmethod
-    def is_target_allowed(cls, host):
-        if YoloState.is_active():
-            return True
-        default_host = os.environ.get("VPS_HOST", "").strip()
-        if default_host and host == default_host:
-            return True
-        return host in cls.ALLOWED_VPS_HOSTS
-
-    @classmethod
-    def has_access(cls, token, requested_command=None, has_stdin=False):
-        if not hmac.compare_digest(token, SECRET_TOKEN):
-            return False
-        if requested_command is None:
-            return True
-        return (
-            isinstance(requested_command, tuple)
-            and len(requested_command) == 2
-            and isinstance(requested_command[0], str)
-            and isinstance(requested_command[1], str)
-            and requested_command[0] in cls.ALLOWED_MODES
-            and cls.is_command_allowed(requested_command[1], has_stdin=has_stdin)
-        )
-
-    @classmethod
-    def has_admin_access(cls, admin_token):
-        return bool(admin_token) and hmac.compare_digest(admin_token, ADMIN_TOKEN)
-
-    @staticmethod
-    def print_accees_doc():
-        return """## Access
-
-Every endpoint except `GET /health` requires the `X-Token` header.
-The token is generated when the server starts and must be kept private.
-Requests with an invalid token or an unapproved mode/command are rejected.
-"""
-
-
-def resolve_ssh_target(target_override=None, enforce_policy=True):
+def resolve_ssh_target(target_override=None):
+    default_user = os.environ.get("VPS_USER", "root").strip()
+    default_host = os.environ.get("VPS_HOST", "").strip()
+    user, host = default_user, default_host
     if target_override is not None:
         raw = target_override.strip()
         if "@" in raw:
             user, host = raw.split("@", 1)
         else:
-            user = os.environ.get("VPS_USER", "root").strip()
             host = raw
-    else:
-        host = os.environ.get("VPS_HOST", "").strip()
-        user = os.environ.get("VPS_USER", "root").strip()
 
     if not _HOST_PATTERN.fullmatch(host) or ".." in host:
         raise ValueError("Invalid VPS host/IP (set VPS_HOST or pass valid target)")
     if not _USER_PATTERN.fullmatch(user):
         raise ValueError("Invalid VPS username")
-    if enforce_policy and not AccessPolicy.is_target_allowed(host):
+    if user != default_user:
+        raise PermissionError("SSH user must match VPS_USER")
+    if host != default_host and host not in ALLOWED_VPS_HOSTS:
         raise PermissionError(
-            f"Target host '{host}' is not in ALLOWED_VPS_HOSTS (enable YOLO or configure VPS_HOST)"
+            f"Target host '{host}' is not in ALLOWED_VPS_HOSTS"
         )
     return f"{user}@{host}"
 
 
 def is_vps_configured():
     try:
-        resolve_ssh_target(enforce_policy=False)
+        resolve_ssh_target()
         return True
     except ValueError:
         return False
@@ -279,7 +165,7 @@ def is_vps_configured():
 def parse_command_payload(raw_body, allow_timeout=False):
     try:
         payload = json.loads(raw_body.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
         raise ValueError("Request body must be valid UTF-8 JSON") from exc
 
     if not isinstance(payload, dict):
@@ -323,61 +209,6 @@ def parse_command_payload(raw_body, allow_timeout=False):
     )
 
 
-def build_ssh_argv(cmd, ssh_executable, target):
-    argv = [
-        ssh_executable,
-        "-T",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "ConnectTimeout=5",
-        "-o",
-        "StrictHostKeyChecking=yes",
-    ]
-    if os.name != "nt":
-        argv.extend([
-            "-o",
-            "ControlMaster=auto",
-            "-o",
-            "ControlPersist=60",
-            "-o",
-            "ControlPath=/tmp/ssh-mux-%r@%h:%p",
-        ])
-    argv.extend([target, cmd])
-    return argv
-
-
-def build_laptop_argv(cmd, powershell_executable):
-    wrapped = (
-        "$ErrorActionPreference = 'Continue'\n"
-        "$global:LASTEXITCODE = 0\n"
-        f"{cmd}\n"
-        "if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n"
-        "elseif (-not $?) { exit 1 }\n"
-        "else { exit 0 }\n"
-    )
-    encoded = base64.b64encode(wrapped.encode("utf-16le")).decode("ascii")
-    return [
-        powershell_executable,
-        "-NoProfile",
-        "-NonInteractive",
-        "-EncodedCommand",
-        encoded,
-    ]
-
-
-def _decode_and_truncate(value):
-    if value is None:
-        return ""
-    if isinstance(value, bytes):
-        text = value.decode("utf-8", errors="replace")
-    else:
-        text = value
-    if len(text) > MAX_OUTPUT_CHARS:
-        return text[:MAX_OUTPUT_CHARS] + f"\n...[truncated {len(text) - MAX_OUTPUT_CHARS} chars]"
-    return text
-
-
 def _safe_kill(proc):
     try:
         if proc.poll() is None:
@@ -387,27 +218,6 @@ def _safe_kill(proc):
 
 
 def _kill_process_tree(proc):
-    if proc.poll() is not None:
-        return None
-
-    if os.name == "nt":
-        try:
-            result = subprocess.run(
-                ["taskkill.exe", "/PID", str(proc.pid), "/T", "/F"],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=5,
-                check=False,
-            )
-            if result.returncode != 0 and proc.poll() is None:
-                _safe_kill(proc)
-                return f"taskkill exited with code {result.returncode}; killed the direct process"
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            _safe_kill(proc)
-            return f"Could not terminate the full process tree: {exc}"
-        return None
-
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except ProcessLookupError:
@@ -418,93 +228,115 @@ def _kill_process_tree(proc):
     return None
 
 
-def _collect_after_timeout(proc, initial_error):
+@contextmanager
+def spawn_diagnostic(argv):
+    if os.name == "nt":
+        from windows_job import spawn
+
+        with spawn(argv) as child:
+            yield child
+        return
+
+    proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, start_new_session=True)
     try:
-        return proc.communicate(timeout=2), None
-    except subprocess.TimeoutExpired as second_error:
-        _safe_kill(proc)
+        yield proc, _kill_process_tree
+    finally:
+        if proc.poll() is None:
+            _kill_process_tree(proc)
+            proc.wait(timeout=3)
+        proc.stdout.close()
+        proc.stderr.close()
+
+
+class RunnerState:
+    def __init__(self):
+        self.stopping = threading.Event()
+        self.condition = threading.Condition()
+        self.active = 0
+
+    @contextmanager
+    def track(self):
+        with self.condition:
+            self.active += 1
         try:
-            return proc.communicate(timeout=2), None
-        except subprocess.TimeoutExpired as final_error:
-            if proc.stdout:
-                proc.stdout.close()
-            if proc.stderr:
-                proc.stderr.close()
-            return (
-                (
-                    final_error.output or second_error.output or initial_error.output,
-                    final_error.stderr or second_error.stderr or initial_error.stderr,
-                ),
-                "Process pipes did not close after termination",
-            )
+            yield
+        finally:
+            with self.condition:
+                self.active -= 1
+                self.condition.notify_all()
+
+    def shutdown(self):
+        self.stopping.set()
+        with self.condition:
+            self.condition.wait_for(lambda: self.active == 0)
 
 
-def run_action(mode, cmd, target=None, timeout_seconds=COMMAND_TIMEOUT_SECONDS, stdin_data=None, proc_holder=None):
-    has_stdin = stdin_data is not None
-    if not AccessPolicy.has_access(SECRET_TOKEN, (mode, cmd), has_stdin=has_stdin):
+RUNNERS = RunnerState()
+
+
+def run_action(mode, cmd, target=None, timeout_seconds=COMMAND_TIMEOUT_SECONDS, stdin_data=None, proc_holder=None, lease=None):
+    with RUNNERS.track():
+        if RUNNERS.stopping.is_set():
+            return {"ok": False, "error": "Server stopping"}
+        return _run_action(mode, cmd, target, timeout_seconds, stdin_data, proc_holder, lease)
+
+
+def _run_action(mode, cmd, target, timeout_seconds, stdin_data, proc_holder, lease):
+    command = cmd.strip(" ")
+    extended = IS_ANDROID and mode != "vps" and command in android_diagnostics.EXTENDED_COMMANDS
+    if (extended and (lease is None or lease != WINDOW.lease())) or not allowed(mode, command, stdin_data):
         return {"ok": False, "error": "Command is not allowed", "spawn_failed": True}
-
-    if proc_holder is not None and proc_holder.get("cancelled"):
-        return {"ok": False, "error": "Cancelled before start", "spawn_failed": True}
-
+    if proc_holder is not None and proc_holder["cancelled"]:
+        return {"ok": False, "error": "Cancelled before start"}
     if mode == "vps":
-        ssh_executable = shutil.which("ssh.exe") or shutil.which("ssh")
-        if not ssh_executable:
-            return {"ok": False, "error": "OpenSSH client was not found", "spawn_failed": True}
-        argv = build_ssh_argv(cmd, ssh_executable, target)
+        try:
+            destination = resolve_ssh_target(target)
+        except (ValueError, PermissionError) as exc:
+            return {"ok": False, "error": str(exc), "spawn_failed": True}
+        argv = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
+                "-o", "StrictHostKeyChecking=yes", destination, command]
     else:
-        powershell_executable = shutil.which("powershell.exe") or shutil.which("powershell")
-        if not powershell_executable:
-            return {"ok": False, "error": "Windows PowerShell was not found", "spawn_failed": True}
-        argv = build_laptop_argv(cmd, powershell_executable)
+        argv = local_catalog().get(command)
+        if argv is None:
+            return {"ok": False, "error": "Permission expired", "spawn_failed": True}
 
     started = time.monotonic()
-    popen_options = {
-        "stdin": subprocess.PIPE if has_stdin else subprocess.DEVNULL,
-        "stdout": subprocess.PIPE,
-        "stderr": subprocess.PIPE,
-        "text": True,
-        "encoding": "utf-8",
-        "errors": "replace",
-    }
     if os.name == "nt":
-        popen_options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+        executable = windows_diagnostics.executable(argv[0])
+    elif IS_ANDROID:
+        executable = str(Path(sys.base_prefix) / "bin" / argv[0])
     else:
-        popen_options["start_new_session"] = True
+        executable = shutil.which(argv[0], path=os.defpath)
+    if not executable:
+        return {"ok": False, "error": "Diagnostic executable unavailable", "spawn_failed": True}
+    def interruption():
+        if RUNNERS.stopping.is_set():
+            return "Server stopping"
+        if proc_holder is not None and proc_holder["cancelled"]:
+            return "Cancelled"
+        if extended and WINDOW.lease() != lease:
+            return "Permission expired"
+        return None
 
     try:
-        proc = subprocess.Popen(argv, **popen_options)
-        if proc_holder is not None:
-            proc_holder["proc"] = proc
-            if proc_holder.get("cancelled"):
-                _kill_process_tree(proc)
-    except OSError as exc:
-        return {"ok": False, "error": f"Could not start command: {exc}", "spawn_failed": True}
-
-    try:
-        stdout, stderr = proc.communicate(input=stdin_data, timeout=timeout_seconds)
-        return {
-            "ok": proc.returncode == 0,
-            "returncode": proc.returncode,
-            "stdout": _decode_and_truncate(stdout),
-            "stderr": _decode_and_truncate(stderr),
-            "timed_out": False,
-            "duration_ms": round((time.monotonic() - started) * 1000),
-        }
-    except subprocess.TimeoutExpired as exc:
-        termination_error = _kill_process_tree(proc)
-        (stdout, stderr), collection_error = _collect_after_timeout(proc, exc)
-        return {
-            "ok": False,
-            "returncode": proc.returncode,
-            "stdout": _decode_and_truncate(stdout),
-            "stderr": _decode_and_truncate(stderr),
-            "timed_out": True,
-            "duration_ms": round((time.monotonic() - started) * 1000),
-            "error": f"Command timed out after {timeout_seconds} seconds",
-            **({"termination_error": termination_error} if termination_error else {}),
-            **({"termination_error": collection_error} if collection_error else {}),
-        }
+        with spawn_diagnostic([executable, *argv[1:]]) as (proc, terminate):
+            try:
+                stdout, stderr, timed_out, error = collect(
+                    proc, timeout_seconds, MAX_OUTPUT_BYTES, terminate, interruption
+                )
+            except OSError:
+                return {"ok": False, "error": "Failed to read diagnostic output"}
+            if error:
+                return {"ok": False, "error": error}
+    except (OSError, subprocess.TimeoutExpired):
+        return {"ok": False, "error": "Could not start or clean up diagnostic", "spawn_failed": True}
+    return {
+        "ok": proc.returncode == 0 and not timed_out,
+        "returncode": proc.returncode,
+        "stdout": stdout, "stderr": stderr, "timed_out": timed_out,
+        "duration_ms": round((time.monotonic() - started) * 1000),
+    }
 
 
 class JobManager:
@@ -529,7 +361,7 @@ class JobManager:
     @classmethod
     def list_jobs(cls):
         with cls._lock:
-            now = time.time()
+            now = time.monotonic()
             return [
                 {
                     "id": job["id"],
@@ -537,25 +369,26 @@ class JobManager:
                     "cmd": job["cmd"],
                     "target": job["target"],
                     "status": job["status"],
-                    "elapsed_seconds": round(now - job["started_at"], 1),
+                    "elapsed_seconds": round((job["finished_at"] or now) - job["started_at"], 1),
                 }
                 for job in cls._jobs.values()
             ]
 
     @classmethod
-    def start_job(cls, mode, cmd, target, timeout_seconds, stdin_data=None):
+    def start_job(cls, mode, cmd, target, timeout_seconds, stdin_data=None, lease=None):
         if not COMMAND_SLOTS.acquire(blocking=False):
             return None
 
         job_id = uuid.uuid4().hex[:12]
-        holder = {"proc": None, "cancelled": False}
+        holder = {"cancelled": False}
         job_record = {
             "id": job_id,
             "mode": mode,
             "cmd": cmd,
             "target": target,
             "status": "running",
-            "started_at": time.time(),
+            "started_at": time.monotonic(),
+            "finished_at": None,
             "result": None,
             "_holder": holder,
         }
@@ -572,19 +405,26 @@ class JobManager:
                     timeout_seconds=timeout_seconds,
                     stdin_data=stdin_data,
                     proc_holder=holder,
+                    lease=lease,
                 )
-            finally:
-                COMMAND_SLOTS.release()
-
+            except Exception:
+                res = {"ok": False, "error": "Internal job error"}
             with cls._lock:
                 job_record["status"] = "cancelled" if holder.get("cancelled") else "done"
+                if holder["cancelled"]:
+                    res = {**res, "ok": False, "error": "Cancelled"}
                 job_record["result"] = res
-            print(
-                f"[AUDIT][JOB_DONE] id={job_id} status={job_record['status']} rc={res.get('returncode')} timed_out={res.get('timed_out')} ms={res.get('duration_ms')}",
-                flush=True,
-            )
+                job_record["finished_at"] = time.monotonic()
+            COMMAND_SLOTS.release()
+            audit(f"Job {job_id}: {job_record['status']}")
 
-        threading.Thread(target=_worker, daemon=True).start()
+        try:
+            threading.Thread(target=_worker, daemon=True).start()
+        except RuntimeError:
+            with cls._lock:
+                del cls._jobs[job_id]
+            COMMAND_SLOTS.release()
+            return None
         return job_id
 
     @classmethod
@@ -595,15 +435,19 @@ class JobManager:
             job = cls._jobs.get(job_id)
             if not job:
                 return None
-            return {
-                "id": job["id"],
-                "mode": job["mode"],
-                "cmd": job["cmd"],
-                "target": job["target"],
-                "status": job["status"],
-                "elapsed_seconds": round(time.time() - job["started_at"], 1),
-                "result": job["result"],
-            }
+            return cls._snapshot(job)
+
+    @staticmethod
+    def _snapshot(job):
+        return {
+            "id": job["id"],
+            "mode": job["mode"],
+            "cmd": job["cmd"],
+            "target": job["target"],
+            "status": job["status"],
+            "elapsed_seconds": round((job["finished_at"] or time.monotonic()) - job["started_at"], 1),
+            "result": job["result"],
+        }
 
     @classmethod
     def cancel_job(cls, job_id):
@@ -613,11 +457,31 @@ class JobManager:
             job = cls._jobs.get(job_id)
             if not job:
                 return None
-            job["_holder"]["cancelled"] = True
-            proc = job["_holder"].get("proc")
-        if proc and proc.poll() is None:
-            _kill_process_tree(proc)
-        return cls.get_job(job_id)
+            if job["status"] == "running":
+                job["_holder"]["cancelled"] = True
+            return cls._snapshot(job)
+
+
+class DiagnosticServer(ThreadingHTTPServer):
+    def __init__(self, address, handler):
+        self.connections = threading.BoundedSemaphore(32)
+        super().__init__(address, handler)
+
+    def process_request(self, request, client_address):
+        if not self.connections.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self.connections.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.connections.release()
 
 
 class ApiHandler(BaseHTTPRequestHandler):
@@ -626,11 +490,27 @@ class ApiHandler(BaseHTTPRequestHandler):
         if self.connection:
             self.connection.settimeout(SOCKET_IO_TIMEOUT_SECONDS)
 
+    def handle(self):
+        def expire_read():
+            try:
+                self.connection.shutdown(socket.SHUT_RD)
+            except OSError:
+                pass
+
+        # HTTP/1.0 closes the connection after one request.
+        self.read_deadline = threading.Timer(2 * SOCKET_IO_TIMEOUT_SECONDS, expire_read)
+        self.read_deadline.daemon = True
+        self.read_deadline.start()
+        try:
+            super().handle()
+        finally:
+            self.read_deadline.cancel()
+
     def log_message(self, format, *args):
-        print(f"[{self.log_date_time_string()}] {format % args}", flush=True)
+        pass  # Raw request lines may contain credentials.
 
     def send_json(self, status, payload):
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        body = json.dumps(payload).encode("utf-8")
         try:
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -641,48 +521,17 @@ class ApiHandler(BaseHTTPRequestHandler):
             pass
 
     def build_skill_doc(self):
-        yolo_active = YoloState.is_active()
-        vps_ready = is_vps_configured()
-        rules_lines = "\n".join(
-            f'- `"{pattern}"`: `{"allow" if allowed else "deny"}`'
-            for pattern, allowed in AccessPolicy.COMMAND_RULES.items()
+        local = ", ".join(sorted(local_catalog()))
+        remote = ", ".join(sorted(VPS_COMMANDS))
+        return (
+            "# Diagnostics API\n\n## Endpoints\n"
+            "GET /health is public. Other endpoints require X-Token.\n"
+            "POST /ask runs a diagnostic. POST /jobs accepts an optional timeout.\n"
+            "GET /jobs lists jobs. GET or DELETE /jobs/<id> inspects or cancels one.\n"
+            "Payload fields: mode, cmd, and optional target (VPS only).\n"
+            f"Local modes: {', '.join(sorted(local_modes()))}. Local commands: {local}.\n"
+            f"VPS mode: vps. VPS commands: {remote}.\n"
         )
-        yolo_note = (
-            f"\n> **YOLO MODE ACTIVE** ({YoloState.remaining_seconds()}s remaining): any command, target, and stdin are allowed.\n"
-            if yolo_active
-            else ""
-        )
-        vps_note = (
-            "Default VPS target is **configured** (`VPS_HOST` is set)."
-            if vps_ready
-            else "Default `VPS_HOST` is not set (pass `\"target\": \"user@host\"` when allowed, or set `VPS_HOST`)."
-        )
-        return f"""#
-{AccessPolicy.print_accees_doc()}
-{yolo_note}
-## Status
-- {vps_note}
-
-## Endpoints
-
-### GET /health
-Returns liveness, `vps_configured`, and `yolo_active` status without authentication.
-
-### GET {SKILL_PATH}
-Returns this skill document.
-
-### POST {ASK_PATH}
-Runs one synchronous command (timeout {COMMAND_TIMEOUT_SECONDS}s).
-Payload: `{{"mode": "vps|laptop", "cmd": "...", "target": "optional user@host", "stdin": "optional text (YOLO only)"}}`.
-Returns HTTP 200 whenever the command process ran (inspect `ok` and `returncode`).
-
-### GET {JOBS_PATH} / POST {JOBS_PATH} / GET {JOBS_PATH}/<id> / DELETE {JOBS_PATH}/<id>
-Runs and inspects long-running background commands (up to {MAX_JOB_TIMEOUT_SECONDS}s).
-Payload: `{{"mode": "vps|laptop", "cmd": "...", "timeout": 300, "target": "...", "stdin": "..."}}`.
-
-Command rules (Copilot-style literal / `*` wildcard / `/regex/flags`; `deny` overrides `allow`):
-{rules_lines}
-"""
 
     def do_GET(self):
         if self.path == "/health":
@@ -692,31 +541,18 @@ Command rules (Copilot-style literal / `*` wildcard / `/regex/flags`; `deny` ove
                     "ok": True,
                     "status": "alive",
                     "vps_configured": is_vps_configured(),
-                    "yolo_active": YoloState.is_active(),
-                },
-            )
-            return
-        if self.path == YOLO_PATH:
-            if not AccessPolicy.has_admin_access(self.headers.get("X-Admin-Token", "")):
-                self.send_json(403, {"ok": False, "error": "Forbidden"})
-                return
-            self.send_json(
-                200,
-                {
-                    "ok": True,
-                    "yolo": YoloState.is_active(),
-                    "remaining_seconds": YoloState.remaining_seconds(),
+                    "yolo_active": bool(remaining()),
                 },
             )
             return
         if self.path == JOBS_PATH:
-            if not AccessPolicy.has_access(self.headers.get("X-Token", "")):
+            if not token_matches(self.headers.get("X-Token", ""), SECRET_TOKEN):
                 self.send_json(403, {"ok": False, "error": "Forbidden"})
                 return
             self.send_json(200, {"ok": True, "jobs": JobManager.list_jobs()})
             return
         if self.path.startswith(f"{JOBS_PATH}/"):
-            if not AccessPolicy.has_access(self.headers.get("X-Token", "")):
+            if not token_matches(self.headers.get("X-Token", ""), SECRET_TOKEN):
                 self.send_json(403, {"ok": False, "error": "Forbidden"})
                 return
             job_id = self.path[len(f"{JOBS_PATH}/"):]
@@ -729,7 +565,7 @@ Command rules (Copilot-style literal / `*` wildcard / `/regex/flags`; `deny` ove
         if self.path != SKILL_PATH:
             self.send_json(404, {"ok": False, "error": "Not found"})
             return
-        if not AccessPolicy.has_access(self.headers.get("X-Token", "")):
+        if not token_matches(self.headers.get("X-Token", ""), SECRET_TOKEN):
             self.send_json(403, {"ok": False, "error": "Forbidden"})
             return
         body = self.build_skill_doc().encode("utf-8")
@@ -743,34 +579,19 @@ Command rules (Copilot-style literal / `*` wildcard / `/regex/flags`; `deny` ove
             pass
 
     def do_POST(self):
-        if self.path == YOLO_PATH:
-            if not AccessPolicy.has_admin_access(self.headers.get("X-Admin-Token", "")):
-                self.send_json(403, {"ok": False, "error": "Forbidden"})
-                return
-            YoloState.enable(YOLO_DURATION_SECONDS)
-            print(f"[AUDIT][YOLO] ENABLED for {YOLO_DURATION_SECONDS}s", flush=True)
-            self.send_json(
-                200,
-                {
-                    "ok": True,
-                    "yolo": True,
-                    "remaining_seconds": YoloState.remaining_seconds(),
-                },
-            )
-            return
-
         if self.path not in {ASK_PATH, JOBS_PATH}:
             self.send_json(404, {"ok": False, "error": "Not found"})
             return
-        if not AccessPolicy.has_access(self.headers.get("X-Token", "")):
+        if not token_matches(self.headers.get("X-Token", ""), SECRET_TOKEN):
             self.send_json(403, {"ok": False, "error": "Forbidden"})
             return
-        try:
-            length = int(self.headers.get("Content-Length", ""))
-        except ValueError:
+        lengths = self.headers.get_all("Content-Length", [])
+        if ("Transfer-Encoding" in self.headers or len(lengths) != 1
+                or not re.fullmatch(r"[0-9]{1,18}", lengths[0])):
             self.send_json(400, {"ok": False, "error": "Invalid Content-Length"})
             return
-        if length < 0 or length > MAX_BODY_BYTES:
+        length = int(lengths[0])
+        if length > MAX_BODY_BYTES:
             self.send_json(413, {"ok": False, "error": "Request body is too large"})
             return
 
@@ -780,6 +601,11 @@ Command rules (Copilot-style literal / `*` wildcard / `/regex/flags`; `deny` ove
             self.send_json(408, {"ok": False, "error": "Request body read timed out"})
             return
 
+        self.read_deadline.cancel()
+        if len(raw_body) != length:
+            self.send_json(400, {"ok": False, "error": "Incomplete request body"})
+            return
+
         is_job = self.path == JOBS_PATH
         try:
             req = parse_command_payload(raw_body, allow_timeout=is_job)
@@ -787,21 +613,19 @@ Command rules (Copilot-style literal / `*` wildcard / `/regex/flags`; `deny` ove
             self.send_json(400, {"ok": False, "error": str(exc)})
             return
 
-        if not AccessPolicy.has_access(
-            self.headers.get("X-Token", ""),
-            (req.mode, req.cmd),
-            has_stdin=(req.stdin is not None),
-        ):
-            print(f"[AUDIT][DENIED] mode={req.mode} cmd={req.cmd!r}", flush=True)
+        extended = req.mode != "vps" and req.cmd.strip(" ") in android_diagnostics.EXTENDED_COMMANDS
+        lease = WINDOW.lease() if extended else None
+        if (extended and lease is None) or not allowed(req.mode, req.cmd, req.stdin) or (req.target is not None and req.mode != "vps"):
+            audit("Command rejected")
             self.send_json(403, {"ok": False, "error": "Forbidden"})
             return
 
         resolved_target = None
         if req.mode == "vps":
             try:
-                resolved_target = resolve_ssh_target(req.target, enforce_policy=True)
+                resolved_target = resolve_ssh_target(req.target)
             except PermissionError as exc:
-                print(f"[AUDIT][TARGET_DENIED] target={req.target!r}", flush=True)
+                audit("SSH target rejected")
                 self.send_json(403, {"ok": False, "error": str(exc)})
                 return
             except ValueError as exc:
@@ -810,15 +634,12 @@ Command rules (Copilot-style literal / `*` wildcard / `/regex/flags`; `deny` ove
 
         if is_job:
             job_id = JobManager.start_job(
-                req.mode, req.cmd, resolved_target, req.timeout, stdin_data=req.stdin
+                req.mode, req.cmd, resolved_target, req.timeout, stdin_data=req.stdin, lease=lease
             )
             if job_id is None:
                 self.send_json(409, {"ok": False, "error": "Busy"})
                 return
-            print(
-                f"[AUDIT][JOB_START] id={job_id} yolo={YoloState.is_active()} mode={req.mode} target={resolved_target} cmd={req.cmd!r}",
-                flush=True,
-            )
+            audit(f"Job {job_id} started ({req.mode})")
             self.send_json(202, {"ok": True, "job_id": job_id, "status": "running"})
             return
 
@@ -826,16 +647,14 @@ Command rules (Copilot-style literal / `*` wildcard / `/regex/flags`; `deny` ove
             self.send_json(409, {"ok": False, "error": "Busy"})
             return
         try:
-            result = run_action(req.mode, req.cmd, resolved_target, stdin_data=req.stdin)
+            result = run_action(req.mode, req.cmd, resolved_target, stdin_data=req.stdin, lease=lease)
+        except Exception:
+            self.send_json(500, {"ok": False, "error": "Internal diagnostic error"})
+            return
         finally:
             COMMAND_SLOTS.release()
 
-        print(
-            f"[AUDIT][ASK] yolo={YoloState.is_active()} mode={req.mode} target={resolved_target} "
-            f"rc={result.get('returncode')} timed_out={result.get('timed_out', False)} "
-            f"ms={result.get('duration_ms', 0)} cmd={req.cmd!r}",
-            flush=True,
-        )
+        audit(f"{req.mode}: {req.cmd.strip()} (rc={result.get('returncode')})")
         status = 502 if result.get("spawn_failed") else 200
         result.pop("spawn_failed", None)
         self.send_json(
@@ -849,16 +668,8 @@ Command rules (Copilot-style literal / `*` wildcard / `/regex/flags`; `deny` ove
         )
 
     def do_DELETE(self):
-        if self.path == YOLO_PATH:
-            if not AccessPolicy.has_admin_access(self.headers.get("X-Admin-Token", "")):
-                self.send_json(403, {"ok": False, "error": "Forbidden"})
-                return
-            YoloState.disable()
-            print("[AUDIT][YOLO] DISABLED", flush=True)
-            self.send_json(200, {"ok": True, "yolo": False})
-            return
         if self.path.startswith(f"{JOBS_PATH}/"):
-            if not AccessPolicy.has_access(self.headers.get("X-Token", "")):
+            if not token_matches(self.headers.get("X-Token", ""), SECRET_TOKEN):
                 self.send_json(403, {"ok": False, "error": "Forbidden"})
                 return
             job_id = self.path[len(f"{JOBS_PATH}/"):]
@@ -871,13 +682,39 @@ Command rules (Copilot-style literal / `*` wildcard / `/regex/flags`; `deny` ove
         self.send_json(404, {"ok": False, "error": "Not found"})
 
 
+def main():
+    from android_console import show_menu
+
+    if not SECRET_TOKEN.isascii() or not SECRET_TOKEN.isprintable() or SECRET_TOKEN.strip() != SECRET_TOKEN:
+        raise SystemExit("RELAY_API_TOKEN must contain printable ASCII without outer whitespace")
+    interactive = sys.stdin.isatty() and sys.stdout.isatty()
+    if not interactive and not _configured_token:
+        raise SystemExit("Set RELAY_API_TOKEN in .env or start in an interactive terminal.")
+    with DiagnosticServer((HOST, PORT), ApiHandler) as server:
+        address = f"{HOST}:{server.server_port}"
+        if IS_ANDROID and interactive:
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                show_menu(WINDOW, SECRET_TOKEN, address, audit, recent_events)
+            except KeyboardInterrupt:
+                pass
+            finally:
+                WINDOW.disable()
+                server.shutdown()
+                worker.join()
+                RUNNERS.shutdown()
+            return
+        print(f"Diagnostics server listening on {address}", flush=True)
+        if interactive and not _configured_token:
+            print(f"X-Token: {SECRET_TOKEN}", flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            RUNNERS.shutdown()
+
+
 if __name__ == "__main__":
-    print(f"VPS/Laptop API listening on http://{HOST}:{PORT}", flush=True)
-    print(f"API Client X-Token:    {SECRET_TOKEN}", flush=True)
-    print(f"Owner X-Admin-Token:   {ADMIN_TOKEN}", flush=True)
-    print(f"Modes: {', '.join(sorted(AccessPolicy.ALLOWED_MODES))}", flush=True)
-    if is_vps_configured():
-        print(f"Default VPS target:    {resolve_ssh_target(enforce_policy=False)}", flush=True)
-    else:
-        print("VPS target:            not set (pass 'target' in YOLO mode or set VPS_HOST)", flush=True)
-    ThreadingHTTPServer((HOST, PORT), ApiHandler).serve_forever()
+    main()
