@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from bootstrap import normalize_base_url
+
 
 def elapsed_clock():
     # Android deep sleep also counts toward the owner's 30-minute grant.
@@ -185,12 +187,38 @@ class SshApprovals:
             self._changed.notify_all()
 
 
+ENTER_KEYS = (10, 13, 343)        # \n, \r, curses.KEY_ENTER
+BACKSPACE_KEYS = (8, 127, 263)    # ^H, DEL, curses.KEY_BACKSPACE
+KEY_DOWN, KEY_UP = 258, 259       # curses.KEY_DOWN, curses.KEY_UP
+KEY_NPAGE, KEY_PPAGE = 338, 339   # curses.KEY_NPAGE, curses.KEY_PPAGE
+ESC = 27
+
+
 class Menu:
-    def __init__(self, window, audit, approvals=None):
+    def __init__(self, window, audit, approvals=None, bootstrap=None):
         self.window = window
         self.audit = audit
         self.approvals = approvals
+        self.bootstrap = bootstrap
         self.page = "home"
+        self.url_input = ""
+        self.url_error = ""
+        self.prompt_url = None  # Only while the prompt is on screen; never stored.
+        self.copied = False
+        self.scroll = 0
+
+    def _show_prompt(self):
+        self.page = "prompt"
+        self.scroll = 0
+        self.copied = self.bootstrap.copy(self.prompt_url)
+        if self.copied:
+            self.audit("Bootstrap prompt скопійовано")
+
+    def _ask_url(self):
+        self.page = "url"
+        self.prompt_url = None
+        self.url_input = ""
+        self.url_error = ""
 
     def press(self, key):
         if self.page == "confirm":
@@ -198,18 +226,52 @@ class Menu:
                 self.window.enable()
                 self.audit("YOLO увімкнено власником")
                 self.page = "home"
-            elif key in (ord("0"), 27):
+            elif key in (ord("0"), ESC):
                 self.page = "home"
         elif self.page == "vps":
-            if key in (ord("0"), 27):
+            if key in (ord("0"), ESC):
                 self.page = "home"
             elif ord("1") <= key <= ord("9"):
                 saved = self.approvals.saved()
                 index = key - ord("1")
                 if index < len(saved) and self.approvals.forget(saved[index]):
                     self.audit(f"VPS забуто: {saved[index]}")
+        elif self.page == "url":
+            # Digits are part of a URL here, so only Esc leaves the page.
+            if key == ESC:
+                self.page = "home"
+            elif key in ENTER_KEYS:
+                try:
+                    self.prompt_url = normalize_base_url(self.url_input)
+                except ValueError as exc:
+                    self.url_error = str(exc)
+                else:
+                    self._show_prompt()
+            elif key in BACKSPACE_KEYS:
+                self.url_input = self.url_input[:-1]
+            elif key == 21:  # Ctrl+U clears the line.
+                self.url_input = ""
+            elif 32 < key < 127 and len(self.url_input) < 2048:
+                self.url_input += chr(key)
+                self.url_error = ""
+        elif self.page == "prompt":
+            if key in (ord("0"), ESC):
+                self.page = "home"
+                self.prompt_url = None
+            elif key == ord("5"):
+                self._ask_url()
+            elif key == ord("6"):
+                self._show_prompt()
+            elif key == KEY_DOWN:
+                self.scroll += 1
+            elif key == KEY_UP:
+                self.scroll = max(0, self.scroll - 1)
+            elif key == KEY_NPAGE:
+                self.scroll += 10
+            elif key == KEY_PPAGE:
+                self.scroll = max(0, self.scroll - 10)
         elif self.page != "home":
-            if key in (ord("0"), 27):
+            if key in (ord("0"), ESC):
                 self.page = "home"
         elif key == ord("1"):
             if self.window.remaining():
@@ -219,16 +281,25 @@ class Menu:
                 self.page = "confirm"
         elif key == ord("2"):
             self.page = "log"
-        elif key == ord("3"):
-            self.page = "token"
+        elif key == ord("3") and self.bootstrap is not None:
+            self._ask_url()
         elif key == ord("4") and self.approvals is not None:
             self.page = "vps"
 
 
-def show_menu(window, token, address, audit, recent, approvals):
+def wrap_text(text, width):
+    """Wrap every line separately so the prompt keeps its own line breaks."""
+    lines = []
+    for line in text.splitlines():
+        lines.extend(textwrap.wrap(line, width, break_on_hyphens=False, break_long_words=True,
+                                   replace_whitespace=False, drop_whitespace=False) or [""])
+    return lines
+
+
+def show_menu(window, bootstrap, address, audit, recent, approvals):
     import curses
 
-    menu = Menu(window, audit, approvals)
+    menu = Menu(window, audit, approvals, bootstrap)
 
     def draw(screen):
         try:
@@ -270,13 +341,27 @@ def show_menu(window, token, address, audit, recent, approvals):
                     lines += [f"…ще {len(saved) - 9} у файлі"]
             elif menu.page == "log":
                 lines += ["[0] Назад", "Журнал (останні події згори)", *reversed(recent())]
-            elif menu.page == "token":
-                lines += ["[0] Сховати", "API X-Token"]
+            elif menu.page == "url":
                 width = max(1, screen.getmaxyx()[1] - 1)
-                lines += [token[i:i + width] for i in range(0, len(token), width)]
+                lines += ["Базова URL сервера, як її бачить клієнт",
+                          "напр. https://phone.example.com"]
+                lines += wrap_text("> " + menu.url_input + "_", width)
+                if menu.url_error:
+                    lines += wrap_text(menu.url_error, width)
+                lines += ["Enter  зберегти · Esc  скасувати"]
+            elif menu.page == "prompt":
+                height, width = screen.getmaxyx()
+                width = max(1, width - 1)
+                status = ("Скопійовано в буфер обміну" if menu.copied
+                          else "Виділи текст нижче (буфер недоступний)")
+                head = ["[0] Назад  [5] Інша URL  [6] Копіювати", status, "↑↓ прокрутка"]
+                body = wrap_text(bootstrap.text(menu.prompt_url), width)
+                room = max(1, height - len(head))
+                menu.scroll = min(menu.scroll, max(0, len(body) - room))
+                lines = head + body[menu.scroll:menu.scroll + room]
             else:
                 toggle = "Вимкнути зараз" if left else "Увімкнути YOLO на 30 хвилин"
-                lines += [f"[1] {toggle}", "[2] Журнал", "[3] Показати API-токен",
+                lines += [f"[1] {toggle}", "[2] Журнал", "[3] Bootstrap prompt",
                           f"[4] Запам’ятані VPS ({len(approvals.saved())})", "Ctrl+C  Зупинити сервер"]
             try:
                 if prompt is not last_prompt:

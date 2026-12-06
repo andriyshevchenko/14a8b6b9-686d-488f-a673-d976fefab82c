@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 import http.client
 import json
 import os
+import shlex
 import socket
 import subprocess
 import sys
@@ -14,6 +15,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import android_console
+import bootstrap
 import process_output
 import server2 as server
 import server2_android
@@ -97,6 +99,53 @@ class VpsRequestTests(unittest.TestCase):
             self.assertFalse(hasattr(vps_ssh, name), name)
 
 
+class BootstrapTests(unittest.TestCase):
+    def test_base_url_is_normalised_or_rejected(self):
+        good = {
+            "phone.example.com": "https://phone.example.com",
+            " HTTPS://Phone.Example.com/Relay/ ": "https://phone.example.com/Relay",
+            "http://10.0.0.5:8080/": "http://10.0.0.5:8080",
+            "https://[2001:DB8::1]:8443": "https://[2001:db8::1]:8443",
+        }
+        for raw, expected in good.items():
+            with self.subTest(raw=raw):
+                self.assertEqual(bootstrap.normalize_base_url(raw), expected)
+        for raw in ("", "   ", "ftp://x", "https://", "https://u:p@h.test", "https://h.test?x=1",
+                    "https://h.test#top", "https://h.test:99999", "https://h.test/a b",
+                    "https://h.test/\x00", "x" * 3000):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                bootstrap.normalize_base_url(raw)
+
+    def test_prompt_is_self_contained_and_shell_safe(self):
+        token = "it's-$(secret)"
+        text = bootstrap.build_prompt("relay.example.com/x/", token)
+        for needed in ("Base URL: https://relay.example.com/x", f"Token: {token}",
+                       "https://relay.example.com/x/skill", "https://relay.example.com/x/ask",
+                       "https://relay.example.com/x/jobs", "https://relay.example.com/x/health",
+                       "X-Token", "YOLO", "approval_denied", "vps_setup_required"):
+            self.assertIn(needed, text)
+        self.assertNotIn("127.0.0.1", text)
+        self.assertNotIn("localhost", text)
+        skill = next(line.strip() for line in text.splitlines() if line.strip().endswith("/skill"))
+        argv = shlex.split(skill)
+        self.assertEqual(argv[:3], ["curl", "-sS", "-H"])
+        self.assertEqual(argv[3], f"X-Token: {token}")
+        self.assertEqual(argv[4], "https://relay.example.com/x/skill")
+
+    def test_clipboard_uses_termux_api_when_present(self):
+        with patch.object(bootstrap.shutil, "which", return_value=None):
+            self.assertFalse(bootstrap.copy_to_clipboard("x"))
+        ok = subprocess.CompletedProcess([], 0)
+        with patch.object(bootstrap.shutil, "which", return_value="/bin/termux-clipboard-set"), \
+                patch.object(bootstrap.subprocess, "run", return_value=ok) as run:
+            self.assertTrue(bootstrap.copy_to_clipboard("привіт"))
+            self.assertEqual(run.call_args.kwargs["input"], "привіт".encode())
+        with patch.object(bootstrap.shutil, "which", return_value="/bin/termux-clipboard-set"), \
+                patch.object(bootstrap.subprocess, "run",
+                             side_effect=subprocess.TimeoutExpired("termux-clipboard-set", 3)):
+            self.assertFalse(bootstrap.copy_to_clipboard("x"))
+
+
 class MenuTests(unittest.TestCase):
     def setUp(self):
         self.now = 4000
@@ -123,12 +172,75 @@ class MenuTests(unittest.TestCase):
         self.press("121")
         self.assertEqual(self.window.remaining(), 0)
 
-    def test_log_and_token_do_not_grant_access(self):
-        for key, page in (("2", "log"), ("3", "token")):
-            self.press(key + "1")
-            self.assertEqual(self.menu.page, page)
-            self.press("0")
+    def test_log_does_not_grant_access_and_token_page_is_gone(self):
+        self.press("21")
+        self.assertEqual(self.menu.page, "log")
+        self.press("0")
+        self.press("3")  # Without a bootstrap prompt there is nothing behind 3.
+        self.assertEqual(self.menu.page, "home")
         self.assertEqual(self.window.remaining(), 0)
+
+    def bootstrap_menu(self, copies=None, clipboard=None):
+        copies = [] if copies is None else copies
+        prompt = bootstrap.Bootstrap(
+            "tok-123", clipboard=clipboard or (lambda text: copies.append(text) or True))
+        self.menu = android_console.Menu(self.window, self.events.append, None, prompt)
+        return copies
+
+    def test_bootstrap_prompt_asks_url_every_time_and_copies(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(Path, "home", return_value=Path(tmp)):
+            copies = self.bootstrap_menu()
+            self.press("3")
+            self.assertEqual(self.menu.page, "url")
+            self.press("ftp://x")
+            self.menu.press(10)
+            self.assertEqual(self.menu.page, "url")
+            self.assertIn("http", self.menu.url_error)
+            self.menu.press(21)  # Ctrl+U
+            self.press("relay.example.com:8443/api10/")
+            self.menu.press(127)
+            self.menu.press(13)
+            self.assertEqual(self.menu.page, "prompt")
+            self.assertTrue(self.menu.copied)
+            self.assertEqual(len(copies), 1)
+            self.assertIn("'X-Token: tok-123'", copies[0])
+            self.assertIn("https://relay.example.com:8443/api10/skill", copies[0])
+            self.menu.press(android_console.KEY_DOWN)
+            self.menu.press(android_console.KEY_DOWN)
+            self.menu.press(android_console.KEY_UP)
+            self.assertEqual(self.menu.scroll, 1)
+            self.press("6")
+            self.assertEqual(copies[1], copies[0])
+            self.assertEqual(self.menu.scroll, 0)
+            self.press("0")
+            self.assertEqual(self.menu.page, "home")
+            self.assertIsNone(self.menu.prompt_url)
+
+            # Nothing is remembered: the next time starts with an empty field.
+            self.press("3")
+            self.assertEqual((self.menu.page, self.menu.url_input), ("url", ""))
+            self.menu.press(android_console.ESC)
+            self.assertEqual(self.menu.page, "home")
+            self.press("3")
+            self.press("http://10.0.0.5:8080")
+            self.menu.press(10)
+            self.assertIn("http://10.0.0.5:8080/skill", copies[-1])
+            self.press("5")
+            self.assertEqual((self.menu.page, self.menu.url_input), ("url", ""))
+            self.press("new.example.org")
+            self.menu.press(343)
+            self.assertIn("https://new.example.org/skill", copies[-1])
+            self.assertEqual(list(Path(tmp).rglob("*")), [])
+            self.assertEqual(self.window.remaining(), 0)
+
+    def test_bootstrap_prompt_without_clipboard(self):
+        self.bootstrap_menu(clipboard=lambda text: False)
+        self.press("3")
+        self.press("phone.example.com")
+        self.menu.press(343)
+        self.assertEqual(self.menu.page, "prompt")
+        self.assertFalse(self.menu.copied)
+        self.assertEqual(self.menu.prompt_url, "https://phone.example.com")
 
     def test_saved_vps_page_forgets_by_number(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -307,6 +419,17 @@ class HttpTests(unittest.TestCase):
         for method in ("GET", "POST", "DELETE"):
             self.assertEqual(self.request(method, "/admin/yolo")[0], 404)
         self.assertFalse(server.remaining())
+
+    def test_bootstrap_prompt_reaches_skill_endpoint(self):
+        text = bootstrap.build_prompt(f"http://127.0.0.1:{self.port}", server.SECRET_TOKEN)
+        skill = next(line.strip() for line in text.splitlines() if line.strip().endswith("/skill"))
+        argv = shlex.split(skill)
+        name, _, value = argv[3].partition(": ")
+        self.assertEqual(name, "X-Token")
+        self.assertTrue(argv[4].endswith("/skill"))
+        status, doc = self.request("GET", "/skill", token=value)
+        self.assertEqual(status, 200)
+        self.assertIn("## Endpoints", doc)
 
     def test_vps_target_is_per_request_for_ask_and_jobs(self):
         for route, host in (("/ask", "first.test"), ("/jobs", "second.test")):
@@ -826,5 +949,32 @@ class TerminalTests(unittest.TestCase):
             self.assertNotIn(pool.submit(ask).result()[0], (403, 408, 409))
             # Without the remembered entry this would wait 30 s for a prompt.
             self.assertLess(time.monotonic() - started, 15)
+
+        def read_until(marker, seconds=4):
+            seen = b""
+            until = time.monotonic() + seconds
+            while marker not in seen and time.monotonic() < until:
+                if select.select([master], [], [], 0.1)[0]:
+                    seen += os.read(master, 8192)
+            return seen
+
+        def press_until(key, marker):
+            # The menu drops pending keys when the SSH prompt disappears, so retry.
+            for _ in range(5):
+                os.write(master, key)
+                if marker in read_until(marker, 1.5):
+                    return
+            self.fail(f"{marker!r} did not appear")
+
+        press_until(b"3", "Базова URL".encode())
+        os.write(master, b"relay.example.com/\r")
+        self.assertIn("Копіювати".encode(), read_until("Копіювати".encode()))
+        os.write(master, b"0")
+        self.assertIn("Bootstrap prompt".encode(), read_until("Bootstrap prompt".encode()))
+        os.write(master, b"3")
+        self.assertIn("Базова URL".encode(), read_until("Базова URL".encode()))
+        os.write(master, b"\x1b")
+        self.assertIn("Bootstrap prompt".encode(), read_until("Bootstrap prompt".encode()))
+        self.assertFalse((Path(home.name) / ".config" / "termux-diagnostics" / "base_url").exists())
         proc.send_signal(signal.SIGINT)
         self.assertEqual(proc.wait(timeout=4), 0)

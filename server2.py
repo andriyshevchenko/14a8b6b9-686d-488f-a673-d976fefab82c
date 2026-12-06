@@ -19,6 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import android_diagnostics
+import bootstrap
 import windows_diagnostics
 from android_console import LocalWindow, SshApprovals
 from process_output import collect
@@ -748,7 +749,8 @@ def main():
             worker = threading.Thread(target=server.serve_forever, daemon=True)
             worker.start()
             try:
-                show_menu(WINDOW, SECRET_TOKEN, address, audit, recent_events, SSH_APPROVALS)
+                prompt = bootstrap.Bootstrap(SECRET_TOKEN)
+                show_menu(WINDOW, prompt, address, audit, recent_events, SSH_APPROVALS)
             except KeyboardInterrupt:
                 pass
             finally:
