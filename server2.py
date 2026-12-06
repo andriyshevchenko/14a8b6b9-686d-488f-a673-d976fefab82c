@@ -20,7 +20,7 @@ from pathlib import Path
 
 import android_diagnostics
 import windows_diagnostics
-from android_console import LocalWindow
+from android_console import LocalWindow, SshApprovals
 from process_output import collect
 import vps_ssh
 
@@ -67,6 +67,7 @@ IS_ANDROID = sys.platform == "android" or hasattr(sys, "getandroidapilevel") or 
                                 "/com.termux/" in os.environ.get("PREFIX", ""))
 )
 SESSION_VPS = None
+SSH_APPROVALS = None
 WINDOW = LocalWindow()
 _LOG = deque(maxlen=80)
 _LOG_LOCK = threading.Lock()
@@ -255,7 +256,19 @@ def _run_action(mode, cmd, target, timeout_seconds, stdin_data, proc_holder, lea
         return {"ok": False, "error": "Cancelled before start"}
     if mode == "vps":
         try:
-            argv = vps_ssh.ssh_argv(target, command, session_target=SESSION_VPS)
+            destination = vps_ssh.target(target)
+            credential_target = SESSION_VPS
+            if SSH_APPROVALS is not None and SESSION_VPS is None:
+                def cancelled():
+                    return RUNNERS.stopping.is_set() or (proc_holder is not None and proc_holder["cancelled"])
+
+                answer = SSH_APPROVALS.request(destination, command, cancelled)
+                if answer != "approved" or cancelled():
+                    reason = "cancelled" if cancelled() else answer
+                    return {"ok": False, "code": "approval_" + reason,
+                            "error": f"Local SSH approval: {reason}"}
+                credential_target = destination
+            argv = vps_ssh.ssh_argv(destination, command, session_target=credential_target)
         except vps_ssh.SetupRequired as exc:
             return {"ok": False, "error": str(exc), "code": "vps_setup_required"}
         except (ValueError, OSError, subprocess.SubprocessError) as exc:
@@ -505,6 +518,8 @@ class ApiHandler(BaseHTTPRequestHandler):
             "GET /jobs lists jobs. GET or DELETE /jobs/<id> inspects or cancels one.\n"
             "Payload fields: mode and cmd. For vps, supply target (user@host or host) unless the owner started with --vps.\n"
             f"Local modes: {', '.join(sorted(local_modes()))}. Local commands: {local}.\n"
+            "On interactive Termux, per-request targets can require local confirmation. "
+            "Allow 30s for a decision, or POST /jobs and poll the returned job ID.\n"
             f"VPS mode: vps. VPS commands: {remote}.\n"
         )
 
@@ -515,7 +530,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                 {
                     "ok": True,
                     "status": "alive",
-                    "vps_configured": SESSION_VPS is not None or vps_ssh.identity().is_file(),
+                    "vps_configured": SSH_APPROVALS is not None or SESSION_VPS is not None or vps_ssh.identity().is_file(),
                     "yolo_active": bool(remaining()),
                 },
             )
@@ -613,6 +628,12 @@ class ApiHandler(BaseHTTPRequestHandler):
         status = 200
         if result.get("code") == "vps_setup_required":
             status = 409
+        elif result.get("code") in {"approval_busy", "approval_cancelled"}:
+            status = 409
+        elif result.get("code") == "approval_expired":
+            status = 408
+        elif result.get("code") == "approval_denied":
+            status = 403
         elif result.pop("spawn_failed", False):
             status = 502
         self.send_json(
@@ -634,7 +655,7 @@ class ApiHandler(BaseHTTPRequestHandler):
 
 
 def main():
-    global SESSION_VPS
+    global SESSION_VPS, SSH_APPROVALS
     from android_console import show_menu
 
     parser = argparse.ArgumentParser(description="Local diagnostics server")
@@ -649,13 +670,15 @@ def main():
     with DiagnosticServer((HOST, PORT), ApiHandler) as server:
         address = f"{HOST}:{server.server_port}"
         if IS_ANDROID and interactive:
+            SSH_APPROVALS = SshApprovals()
             worker = threading.Thread(target=server.serve_forever, daemon=True)
             worker.start()
             try:
-                show_menu(WINDOW, SECRET_TOKEN, address, audit, recent_events)
+                show_menu(WINDOW, SECRET_TOKEN, address, audit, recent_events, SSH_APPROVALS)
             except KeyboardInterrupt:
                 pass
             finally:
+                SSH_APPROVALS.close()
                 WINDOW.disable()
                 server.shutdown()
                 worker.join()

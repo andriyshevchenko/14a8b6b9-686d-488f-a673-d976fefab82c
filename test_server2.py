@@ -373,6 +373,48 @@ class HttpTests(unittest.TestCase):
                         self.assertEqual(status, 200)
                     self.assertEqual(data["target"], "owner@box.test")
 
+    def test_ssh_approval_binds_only_one_request(self):
+        approvals = android_console.SshApprovals()
+        def prompt():
+            until = time.monotonic() + 2
+            while time.monotonic() < until:
+                shown = approvals.current()
+                if shown:
+                    return shown
+                time.sleep(0.01)
+            self.fail("SSH confirmation did not appear")
+        payload = json.dumps({"mode": "vps", "target": "ops@box.test", "cmd": "uname -r"})
+        with patch.object(server, "SSH_APPROVALS", approvals), \
+                patch.object(server, "SESSION_VPS", None), \
+                patch.object(vps_ssh, "ssh_argv", side_effect=ValueError("test stop")) as ssh, \
+                ThreadPoolExecutor(max_workers=1) as pool:
+            try:
+                first = pool.submit(self.request, "POST", "/ask", payload)
+                shown = prompt()
+                self.assertEqual((shown.destination, shown.command), ("ops@box.test", "uname -r"))
+                self.assertEqual(self.request("GET", "/health")[0], 200)
+                self.assertEqual(self.request("POST", "/ask", payload)[1]["code"], "approval_busy")
+                approvals.decide(shown, False)
+                self.assertEqual(first.result()[0], 403)
+                ssh.assert_not_called()
+                status, ack = self.request("POST", "/jobs", payload)
+                self.assertEqual(status, 202)
+                second = prompt()
+                approvals.decide(shown, True)
+                self.assertIsNone(second.answer)
+                approvals.decide(second, True)
+                self.wait_done(ack["job_id"])
+                ssh.assert_called_once_with("ops@box.test", "uname -r", session_target="ops@box.test")
+                _, ack = self.request("POST", "/jobs", payload)
+                third = prompt()
+                self.request("DELETE", "/jobs/" + ack["job_id"])
+                self.assertEqual(self.wait_done(ack["job_id"])["status"], "cancelled")
+                approvals.decide(third, True)
+                self.assertEqual(ssh.call_count, 1)
+            finally:
+                approvals.close()
+        self.assertEqual(android_console.SshApprovals().request("x", "id", lambda: False, 0), "expired")
+
     def test_live_menu_permission_changes(self):
         menu = android_console.Menu(server.WINDOW, lambda message: None)
         data = json.dumps(dict(mode="phone", cmd="cat /proc/meminfo"))
@@ -543,5 +585,26 @@ class TerminalTests(unittest.TestCase):
         expect_health(True)
         os.write(master, b"1")
         expect_health(False)
+        def ask():
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=6)
+            try:
+                body = json.dumps({"mode": "vps", "cmd": "uname -r", "target": "ops@menu.test"})
+                conn.request("POST", "/ask", body, {"X-Token": "test-menu-only"})
+                resp = conn.getresponse()
+                return resp.status, json.loads(resp.read())
+            finally:
+                conn.close()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            reply = pool.submit(ask)
+            until = time.monotonic() + 4
+            output = b""
+            while b"uname -r" not in output and time.monotonic() < until:
+                if select.select([master], [], [], 0.1)[0]:
+                    output += os.read(master, 8192)
+            self.assertIn(b"ops@menu.test", output)
+            self.assertIn(b"uname -r", output)
+            os.write(master, b"0")
+            self.assertEqual(reply.result()[0], 403)
         proc.send_signal(signal.SIGINT)
         self.assertEqual(proc.wait(timeout=4), 0)
