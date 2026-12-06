@@ -312,7 +312,7 @@ def _run_action(mode, cmd, target, timeout_seconds, stdin_data, proc_holder, lea
                 # YOLO: no confirmation, the owner's own keys, until the window ends.
                 credential_target = destination
                 window_bound = bind(True)
-            elif SSH_APPROVALS is not None and SSH_APPROVALS.interactive and SESSION_VPS is None:
+            elif SSH_APPROVALS is not None and SSH_APPROVALS.interactive:
                 def cancelled():
                     return RUNNERS.stopping.is_set() or (proc_holder is not None and proc_holder["cancelled"])
 
@@ -580,10 +580,11 @@ class ApiHandler(BaseHTTPRequestHandler):
             "GET /jobs lists jobs. GET or DELETE /jobs/<id> inspects or cancels one.\n"
             "Payload fields: mode and cmd. For vps, supply target (user@host or host) unless the owner started with --vps.\n"
             f"Local modes: {', '.join(sorted(local_modes()))}. Local commands: {local}.\n"
-            "On interactive Termux without --vps, a new user@host needs local confirmation; the owner "
+            "On interactive Termux, a new user@host needs local confirmation; the owner "
             "can remember it, after which the listed VPS diagnostics for that exact account and host "
             "run without asking with the owner's own SSH keys, also after restarts, with --vps "
-            "and in background runs. "
+            "and in background runs. Without such approval a vps request fails with code "
+            "vps_setup_required (HTTP 409). "
             "Allow 30s for a decision, or POST /jobs and poll the returned job ID.\n"
             f"VPS mode: vps. VPS commands: {remote}.\n"
             + ("YOLO is active: the lists above do not apply. Local modes run any shell command "
@@ -600,7 +601,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                     "ok": True,
                     "status": "alive",
                     "vps_configured": (SSH_APPROVALS is not None and (SSH_APPROVALS.interactive or bool(SSH_APPROVALS.saved())))
-                                      or SESSION_VPS is not None or vps_ssh.identity().is_file(),
+                                      or SESSION_VPS is not None,
                     "yolo_active": bool(remaining()),
                 },
             )

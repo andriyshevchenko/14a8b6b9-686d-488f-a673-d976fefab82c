@@ -81,78 +81,20 @@ class VpsRequestTests(unittest.TestCase):
                 with self.subTest(bad=bad), self.assertRaises(ValueError):
                     vps_ssh.target(bad)
 
-    def test_existing_key_is_scoped_to_exact_startup_destination(self):
-        with tempfile.TemporaryDirectory() as tmp, patch.object(Path, "home", return_value=Path(tmp)):
-            dest = "owner@box.test"
-            argv = vps_ssh.ssh_argv(dest, "uname -r", session_target=dest)
-            self.assertEqual(argv[-2:], [dest, "uname -r"])
-            self.assertIn("StrictHostKeyChecking=yes", argv)
-            self.assertNotIn("-i", argv)
-            for other in ("root@box.test", "owner@other.test"):
-                with self.assertRaises(vps_ssh.SetupRequired):
-                    vps_ssh.ssh_argv(other, "uname -r", session_target=dest)
-            with self.assertRaisesRegex(ValueError, "Unknown VPS diagnostic"):
-                vps_ssh.ssh_argv(dest, "anything-else", session_target=dest)
-
-    def test_no_personal_identity_fallback(self):
-        with tempfile.TemporaryDirectory() as tmp, patch.object(Path, "home", return_value=Path(tmp)):
-            with self.assertRaisesRegex(ValueError, "public key"):
-                vps_ssh.ssh_argv("alice@box.test", "id")
-            key = vps_ssh.identity()
-            key.parent.mkdir(parents=True)
-            key.touch()
-            with self.assertRaisesRegex(ValueError, "not trusted"):
-                vps_ssh.ssh_argv("alice@box.test", "id")
-            known = Path(tmp) / ".ssh/known_hosts"
-            known.parent.mkdir()
-            known.touch()
-            with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)):
-                argv = vps_ssh.ssh_argv("alice@box.test", "uname -r")
-            self.assertEqual(argv[-2:], ["alice@box.test", "uname -r"])
-            self.assertEqual(argv[argv.index("-i") + 1], str(key))
-            for option in ("IdentityAgent=none", "IdentityFile=none", "IdentitiesOnly=yes",
-                           "StrictHostKeyChecking=yes", "UpdateHostKeys=no"):
-                self.assertIn(option, argv)
-            with self.assertRaisesRegex(ValueError, "Unknown VPS diagnostic"):
-                vps_ssh.ssh_argv("alice@box.test", "anything-else")
-
-    def test_concurrent_key_creation_without_hard_links(self):
-        def generate(argv, **kwargs):
-            time.sleep(0.05)
-            Path(argv[-1]).write_bytes(b"fixture")
-
-        with tempfile.TemporaryDirectory() as tmp:
-            key = Path(tmp) / "diagnostics" / "id_ed25519"
-            if hasattr(os, "link"):
-                self.addCleanup(setattr, os, "link", os.link)
-                del os.link  # Simulate the Termux Python build.
-            with patch.object(vps_ssh, "keygen", return_value="ssh-keygen"), \
-                    patch.object(subprocess, "run", side_effect=generate) as keygen:
-                with ThreadPoolExecutor(max_workers=3) as workers:
-                    list(workers.map(vps_ssh.ensure_identity, [key] * 3))
-                self.assertEqual(key.read_bytes(), b"fixture")
-                vps_ssh.ensure_identity(key)
-                keygen.assert_called_once()
-
-    @unittest.skipUnless(os.name == "posix" and shutil.which("ssh-keygen"), "Unix OpenSSH tools")
-    def test_restricted_key_can_be_reused(self):
-        with tempfile.TemporaryDirectory() as tmp, patch.object(Path, "home", return_value=Path(tmp)):
-            line = vps_ssh.authorized_key()
-            self.assertEqual(line, vps_ssh.authorized_key())
-            self.assertTrue(line.startswith('restrict,command="'))
-            command, key = line[len('restrict,command="'):].split('" ssh-ed25519 ', 1)
-            command = command.replace(chr(92) + '"', '"')
-            env = dict(os.environ, SSH_ORIGINAL_COMMAND="uname -r")
-            output = subprocess.check_output(["sh", "-c", command], env=env)
-            self.assertEqual(output, subprocess.check_output(["uname", "-r"]))
-            env["SSH_ORIGINAL_COMMAND"] = "anything-else"
-            self.assertEqual(subprocess.run(["sh", "-c", command], env=env).returncode, 126)
-            known = Path(tmp) / ".ssh/known_hosts"
-            known.parent.mkdir()
-            known.write_text("box.test ssh-ed25519 " + key + "\n", encoding="ascii")
-            self.assertEqual(vps_ssh.ssh_argv("box.test", "hostname")[-1], "hostname")
-            with self.assertRaisesRegex(ValueError, "not trusted"):
-                vps_ssh.ssh_argv("other.test", "hostname")
+    def test_only_owner_keys_for_an_approved_destination(self):
+        dest = "owner@box.test"
+        argv = vps_ssh.ssh_argv(dest, "uname -r", session_target=dest)
+        self.assertEqual(argv[-2:], [dest, "uname -r"])
+        self.assertIn("StrictHostKeyChecking=yes", argv)
+        for option in ("-i", "-F", "IdentityAgent=none", "IdentitiesOnly=yes"):
+            self.assertNotIn(option, argv)
+        for other, session in (("root@box.test", dest), ("owner@other.test", dest), (dest, None)):
+            with self.subTest(other=other), self.assertRaisesRegex(vps_ssh.SetupRequired, "not approved"):
+                vps_ssh.ssh_argv(other, "uname -r", session_target=session)
+        with self.assertRaisesRegex(ValueError, "Unknown VPS diagnostic"):
+            vps_ssh.ssh_argv(dest, "anything-else", session_target=dest)
+        for name in ("identity", "keygen", "ensure_identity", "authorized_key"):
+            self.assertFalse(hasattr(vps_ssh, name), name)
 
 
 class MenuTests(unittest.TestCase):
@@ -504,7 +446,7 @@ class HttpTests(unittest.TestCase):
                 (False, None, "ops@saved.test", "ops@saved.test"),
                 (False, None, "ops@new.test", None),
                 (True, "owner@box.test", "ops@saved.test", "ops@saved.test"),
-                (True, "owner@box.test", "ops@new.test", "owner@box.test"),
+                (False, "owner@box.test", "ops@new.test", "owner@box.test"),
                 (True, "owner@box.test", "owner@box.test", "owner@box.test"),
             )
             for interactive, session, target, credentials in cases:
@@ -525,6 +467,35 @@ class HttpTests(unittest.TestCase):
                     patch.object(server, "SESSION_VPS", None), \
                     patch.object(Path, "home", return_value=Path(tmp)):
                 self.assertTrue(self.request("GET", "/health")[1]["vps_configured"])
+
+    def test_startup_vps_no_longer_blocks_confirming_other_destinations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / "approved_vps"
+            approvals = android_console.SshApprovals(store, normalize=vps_ssh.target)
+            payload = json.dumps({"mode": "vps", "target": "ops@new.test", "cmd": "uptime"})
+            with patch.object(server, "SSH_APPROVALS", approvals), \
+                    patch.object(server, "SESSION_VPS", "owner@box.test"), \
+                    patch.object(vps_ssh, "ssh_argv", side_effect=ValueError("test stop")) as ssh, \
+                    ThreadPoolExecutor(max_workers=1) as pool:
+                try:
+                    reply = pool.submit(self.request, "POST", "/ask", payload)
+                    approvals.decide(pending_from(approvals, self), True, remember=True)
+                    reply.result()
+                    ssh.assert_called_once_with("ops@new.test", "uptime",
+                                                session_target="ops@new.test", unrestricted=False)
+                    self.assertEqual(approvals.saved(), ["ops@new.test"])
+                finally:
+                    approvals.close()
+
+    def test_unapproved_vps_without_menu_is_refused_clearly(self):
+        approvals = android_console.SshApprovals(interactive=False)
+        with patch.object(server, "SSH_APPROVALS", approvals), patch.object(server, "SESSION_VPS", None):
+            status, data = self.request("POST", "/ask", json.dumps(
+                {"mode": "vps", "target": "ops@new.test", "cmd": "uptime"}))
+        self.assertEqual(status, 409)
+        self.assertEqual(data["code"], "vps_setup_required")
+        self.assertIn("Termux menu", data["error"])
+        self.assertFalse(self.request("GET", "/health")[1]["vps_configured"])
 
     def test_catalog_vps_job_stays_visible_after_yolo_but_free_job_does_not(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -659,9 +630,11 @@ class HttpTests(unittest.TestCase):
         argv = vps_ssh.ssh_argv("ops@box.test", "rm -rf /tmp/x", session_target="ops@box.test",
                                 unrestricted=True)
         self.assertEqual(argv[-2:], ["ops@box.test", "rm -rf /tmp/x"])
-        with self.assertRaisesRegex(ValueError, "Unknown VPS diagnostic"):
+        with self.assertRaisesRegex(vps_ssh.SetupRequired, "not approved"):
             vps_ssh.ssh_argv("ops@box.test", "rm -rf /tmp/x", session_target="other@box.test",
                              unrestricted=True)
+        with self.assertRaisesRegex(ValueError, "Unknown VPS diagnostic"):
+            vps_ssh.ssh_argv("ops@box.test", "rm -rf /tmp/x", session_target="ops@box.test")
 
     def test_invalid_framing_has_no_side_effect(self):
         data = b'{"mode":"phone","cmd":"id"}'
