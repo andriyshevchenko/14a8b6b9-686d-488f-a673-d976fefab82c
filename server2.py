@@ -21,6 +21,7 @@ import android_diagnostics
 import windows_diagnostics
 from android_console import LocalWindow
 from process_output import collect
+from vps_selection import USER_PATTERN, VpsSelection, valid_host
 
 
 
@@ -59,14 +60,21 @@ MAX_OUTPUT_BYTES = 256_000
 MAX_CONCURRENT_COMMANDS = 4
 MAX_STORED_JOBS = 50
 COMMAND_SLOTS = threading.BoundedSemaphore(MAX_CONCURRENT_COMMANDS)
-_HOST_PATTERN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?")
-_USER_PATTERN = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
 _JOB_ID_PATTERN = re.compile(r"[a-f0-9]{12}")
 ALLOWED_VPS_HOSTS = {h.strip() for h in os.environ.get("ALLOWED_VPS_HOSTS", "").split(",") if h.strip()}
 IS_ANDROID = sys.platform == "android" or hasattr(sys, "getandroidapilevel") or (
     os.name == "posix" and bool(os.environ.get("TERMUX_VERSION") or
                                 "/com.termux/" in os.environ.get("PREFIX", ""))
 )
+def termux_vps_selection():
+    user = os.environ.get("VPS_USER", "root").strip()
+    if (IS_ANDROID and not os.environ.get("VPS_HOST", "").strip()
+            and not ALLOWED_VPS_HOSTS and USER_PATTERN.fullmatch(user)):
+        return VpsSelection(user)
+    return None
+
+
+VPS_SELECTION = termux_vps_selection()
 WINDOW = LocalWindow()
 _LOG = deque(maxlen=80)
 _LOG_LOCK = threading.Lock()
@@ -133,6 +141,11 @@ class CommandRequest:
 def resolve_ssh_target(target_override=None):
     default_user = os.environ.get("VPS_USER", "root").strip()
     default_host = os.environ.get("VPS_HOST", "").strip()
+    if not default_host:
+        if len(ALLOWED_VPS_HOSTS) == 1:
+            default_host = next(iter(ALLOWED_VPS_HOSTS))
+        elif VPS_SELECTION and VPS_SELECTION.user == default_user and not ALLOWED_VPS_HOSTS:
+            default_host = VPS_SELECTION.selected
     user, host = default_user, default_host
     if target_override is not None:
         raw = target_override.strip()
@@ -141,13 +154,16 @@ def resolve_ssh_target(target_override=None):
         else:
             host = raw
 
-    if not _HOST_PATTERN.fullmatch(host) or ".." in host:
+    if not valid_host(host):
         raise ValueError("Invalid VPS host/IP (set VPS_HOST or pass valid target)")
-    if not _USER_PATTERN.fullmatch(user):
+    if not USER_PATTERN.fullmatch(user):
         raise ValueError("Invalid VPS username")
     if user != default_user:
         raise PermissionError("SSH user must match VPS_USER")
     if host != default_host and host not in ALLOWED_VPS_HOSTS:
+        if VPS_SELECTION and not default_host and not ALLOWED_VPS_HOSTS:
+            VPS_SELECTION.note_host(host)
+            raise PermissionError("Select the known SSH host in the local Termux menu (4)")
         raise PermissionError(
             f"Target host '{host}' is not in ALLOWED_VPS_HOSTS"
         )
@@ -684,7 +700,7 @@ def main():
             worker = threading.Thread(target=server.serve_forever, daemon=True)
             worker.start()
             try:
-                show_menu(WINDOW, SECRET_TOKEN, address, audit, recent_events)
+                show_menu(WINDOW, SECRET_TOKEN, address, audit, recent_events, VPS_SELECTION)
             except KeyboardInterrupt:
                 pass
             finally:

@@ -1,3 +1,5 @@
+import base64
+import hmac
 import http.client
 import json
 import os
@@ -15,6 +17,7 @@ import android_console
 import process_output
 import server2 as server
 import server2_android
+from vps_selection import VpsSelection
 import windows_diagnostics
 
 
@@ -67,6 +70,81 @@ class InputTests(unittest.TestCase):
         for token in ("", None, "é", "wrong"):
             self.assertFalse(server.token_matches(token, "correct"))
         self.assertTrue(server.token_matches("correct", "correct"))
+
+
+class VpsSelectionTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.selection = VpsSelection("root", self.home)
+        self.selection.known_hosts.parent.mkdir()
+        for setting in (patch.object(server, "VPS_SELECTION", self.selection),
+                        patch.object(server, "ALLOWED_VPS_HOSTS", set()),
+                        patch.dict(os.environ, {"VPS_HOST": "", "VPS_USER": "root"})):
+            setting.start()
+            self.addCleanup(setting.stop)
+
+    def test_choose_once_then_restart_without_target(self):
+        self.selection.known_hosts.write_text(
+            "example.test ssh-ed25519 key\nexample.test ssh-rsa key\n"
+            "@revoked other.test ssh-ed25519 key\n", encoding="ascii")
+        menu = android_console.Menu(server.WINDOW, lambda _: None, self.selection)
+        self.assertFalse(server.is_vps_configured())
+        menu.press(ord("4"))
+        self.assertEqual(menu.hosts, ["example.test"])
+        self.assertFalse(server.is_vps_configured())
+        menu.press(ord("2"))
+        self.assertEqual(server.resolve_ssh_target(), "root@example.test")
+        with patch.object(server, "VPS_SELECTION", VpsSelection("root", self.home)):
+            self.assertTrue(server.is_vps_configured())
+            self.assertEqual(server.resolve_ssh_target(), "root@example.test")
+        for target in ("other.test", "nobody@example.test"):
+            with self.assertRaises(PermissionError):
+                server.resolve_ssh_target(target)
+        menu.press(ord("4"))
+        menu.press(ord("9"))
+        self.assertFalse(server.is_vps_configured())
+        self.assertEqual(VpsSelection("root", self.home).selected, "")
+
+    def test_hashed_hint_only_proposes_a_matching_known_host(self):
+        host = "box.test"
+        salt = b"example salt for ssh"
+        tag = hmac.digest(salt, host.encode(), "sha1")
+        hashed = "|1|" + base64.b64encode(salt).decode() + "|" + base64.b64encode(tag).decode()
+        self.selection.known_hosts.write_text(f"{hashed} ssh-ed25519 key\n", encoding="ascii")
+        self.assertEqual(self.selection.candidates(), [])
+        for target in ("unknown.test", host):
+            with self.assertRaises(PermissionError):
+                server.resolve_ssh_target(target)
+        self.assertEqual(self.selection.candidates(), [host])
+        self.assertFalse(server.is_vps_configured())
+        with self.assertRaises(ValueError):
+            self.selection.choose("unknown.test")
+        self.selection.choose(host)
+        self.assertEqual(server.resolve_ssh_target(), "root@box.test")
+
+    def test_environment_takes_priority_over_saved_selection(self):
+        self.selection.selected = "saved.test"
+        with patch.dict(os.environ, {"VPS_HOST": "configured.test"}):
+            self.assertEqual(server.resolve_ssh_target(), "root@configured.test")
+            with self.assertRaises(PermissionError):
+                server.resolve_ssh_target("saved.test")
+        with patch.object(server, "ALLOWED_VPS_HOSTS", {"only.test"}):
+            self.assertEqual(server.resolve_ssh_target(), "root@only.test")
+
+    def test_menu_selects_one_of_multiple_and_rechecks_at_confirmation(self):
+        self.selection.known_hosts.write_text("a.test ssh-rsa key\nb.test ssh-rsa key\n", encoding="ascii")
+        menu = android_console.Menu(server.WINDOW, lambda _: None, self.selection)
+        menu.press(ord("4"))
+        menu.press(ord("6"))
+        self.selection.known_hosts.write_text("a.test ssh-rsa key\n", encoding="ascii")
+        menu.press(ord("2"))
+        self.assertTrue(menu.error)
+        self.assertFalse(server.is_vps_configured())
+        menu.press(ord("4"))
+        menu.press(ord("2"))
+        self.assertEqual(server.resolve_ssh_target(), "root@a.test")
 
 
 class MenuTests(unittest.TestCase):
