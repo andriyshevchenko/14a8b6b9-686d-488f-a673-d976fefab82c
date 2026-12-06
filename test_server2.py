@@ -415,6 +415,59 @@ class HttpTests(unittest.TestCase):
                 approvals.close()
         self.assertEqual(android_console.SshApprovals().request("x", "id", lambda: False, 0), "expired")
 
+    def test_ssh_window_covers_same_account_only_until_expiry_or_disable(self):
+        now = [1000]
+        window = android_console.LocalWindow(lambda: now[0])
+        approvals = android_console.SshApprovals(window)
+
+        def pending():
+            until = time.monotonic() + 2
+            while time.monotonic() < until:
+                item = approvals.current()
+                if item:
+                    return item
+                time.sleep(0.01)
+            self.fail("SSH confirmation did not appear")
+
+        def ask(target="ops@box.test", cmd="uname -r"):
+            return self.request("POST", "/ask", json.dumps(dict(mode="vps", target=target, cmd=cmd)))
+
+        with patch.object(server, "SSH_APPROVALS", approvals), patch.object(server, "WINDOW", window), \
+                patch.object(server, "SESSION_VPS", None), \
+                patch.object(vps_ssh, "ssh_argv", side_effect=ValueError("test stop")) as ssh, \
+                ThreadPoolExecutor(max_workers=1) as pool:
+            try:
+                window.enable()
+                first = pool.submit(ask)
+                shown = pending()
+                self.assertTrue(shown.binds_window)
+                approvals.decide(shown, True)
+                first.result()
+                self.assertEqual(approvals.active_destination(), "ops@box.test")
+                for command in ("uptime", "cat /var/run/reboot-required"):
+                    ask(cmd=command)
+                    ssh.assert_called_with("ops@box.test", command, session_target="ops@box.test")
+                self.assertEqual(ask(cmd="not-in-catalog")[0], 403)
+                for target in ("other@box.test", "ops@other.test"):
+                    other = pool.submit(ask, target)
+                    shown = pending()
+                    self.assertFalse(shown.binds_window)
+                    approvals.decide(shown, False)
+                    self.assertEqual(other.result()[0], 403)
+                now[0] += 1800
+                self.assertIsNone(approvals.active_destination())
+                window.enable()
+                again = pool.submit(ask)
+                shown = pending()
+                self.assertTrue(shown.binds_window)
+                window.disable()
+                approvals.decide(shown, True)
+                self.assertEqual(again.result()[0], 408)
+                self.assertIsNone(approvals.active_destination())
+                self.assertEqual(ssh.call_count, 3)
+            finally:
+                approvals.close()
+
     def test_live_menu_permission_changes(self):
         menu = android_console.Menu(server.WINDOW, lambda message: None)
         data = json.dumps(dict(mode="phone", cmd="cat /proc/meminfo"))

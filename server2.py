@@ -254,6 +254,7 @@ def _run_action(mode, cmd, target, timeout_seconds, stdin_data, proc_holder, lea
         return {"ok": False, "error": "Command is not allowed", "spawn_failed": True}
     if proc_holder is not None and proc_holder["cancelled"]:
         return {"ok": False, "error": "Cancelled before start"}
+    window_bound = extended
     if mode == "vps":
         try:
             destination = vps_ssh.target(target)
@@ -262,7 +263,8 @@ def _run_action(mode, cmd, target, timeout_seconds, stdin_data, proc_holder, lea
                 def cancelled():
                     return RUNNERS.stopping.is_set() or (proc_holder is not None and proc_holder["cancelled"])
 
-                answer = SSH_APPROVALS.request(destination, command, cancelled)
+                window_bound = lease is not None
+                answer = SSH_APPROVALS.request(destination, command, cancelled, lease=lease)
                 if answer != "approved" or cancelled():
                     reason = "cancelled" if cancelled() else answer
                     return {"ok": False, "code": "approval_" + reason,
@@ -292,10 +294,13 @@ def _run_action(mode, cmd, target, timeout_seconds, stdin_data, proc_holder, lea
             return "Server stopping"
         if proc_holder is not None and proc_holder["cancelled"]:
             return "Cancelled"
-        if extended and WINDOW.lease() != lease:
+        if window_bound and WINDOW.lease() != lease:
             return "Permission expired"
         return None
 
+    error = interruption()
+    if error:
+        return {"ok": False, "error": error}
     try:
         with spawn_diagnostic([executable, *argv[1:]]) as (proc, terminate):
             try:
@@ -519,6 +524,8 @@ class ApiHandler(BaseHTTPRequestHandler):
             "Payload fields: mode and cmd. For vps, supply target (user@host or host) unless the owner started with --vps.\n"
             f"Local modes: {', '.join(sorted(local_modes()))}. Local commands: {local}.\n"
             "On interactive Termux, per-request targets can require local confirmation. "
+            "During Termux YOLO, approval of the first SSH destination covers the listed VPS "
+            "diagnostics for that exact account and host until YOLO ends. "
             "Allow 30s for a decision, or POST /jobs and poll the returned job ID.\n"
             f"VPS mode: vps. VPS commands: {remote}.\n"
         )
@@ -588,7 +595,8 @@ class ApiHandler(BaseHTTPRequestHandler):
             return
 
         extended = req.mode != "vps" and req.cmd.strip(" ") in android_diagnostics.EXTENDED_COMMANDS
-        lease = WINDOW.lease() if extended else None
+        interactive_ssh = req.mode == "vps" and SSH_APPROVALS is not None and SESSION_VPS is None
+        lease = WINDOW.lease() if extended or interactive_ssh else None
         if (extended and lease is None) or not allowed(req.mode, req.cmd, req.stdin) or (req.target is not None and req.mode != "vps"):
             audit("Command rejected")
             self.send_json(403, {"ok": False, "error": "Forbidden"})
@@ -670,7 +678,7 @@ def main():
     with DiagnosticServer((HOST, PORT), ApiHandler) as server:
         address = f"{HOST}:{server.server_port}"
         if IS_ANDROID and interactive:
-            SSH_APPROVALS = SshApprovals()
+            SSH_APPROVALS = SshApprovals(WINDOW)
             worker = threading.Thread(target=server.serve_forever, daemon=True)
             worker.start()
             try:

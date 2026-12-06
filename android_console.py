@@ -48,22 +48,31 @@ class SshPrompt:
     destination: str
     command: str
     deadline: float
+    binds_window: bool = False
     answer: str | None = None
 
 
 class SshApprovals:
-    """One local decision per request. A keypress applies only to the prompt drawn."""
+    """A one-shot decision or a grant for one destination in one YOLO window."""
 
-    def __init__(self):
+    def __init__(self, window=None):
+        self._window = window
+        self._grant = None
         self._changed = threading.Condition()
         self._pending = None
         self._closed = False
 
-    def request(self, destination, command, cancelled, timeout=30):
+    def request(self, destination, command, cancelled, timeout=30, *, lease=None):
         prompt = SshPrompt(destination, command, elapsed_clock() + timeout)
         with self._changed:
             if self._closed or cancelled():
                 return "cancelled"
+            if lease is not None:
+                if self._window is None or self._window.lease() != lease:
+                    return "expired"
+                if self._grant == (lease, destination):
+                    return "approved"
+                prompt.binds_window = self._grant is None or self._grant[0] != lease
             if self._pending is not None:
                 return "busy"
             self._pending = prompt
@@ -71,9 +80,13 @@ class SshApprovals:
                 while True:
                     if self._closed or cancelled():
                         return "cancelled"
+                    if lease is not None and self._window.lease() != lease:
+                        return "expired"
                     if elapsed_clock() >= prompt.deadline:
                         return "expired"
                     if prompt.answer is not None:
+                        if prompt.answer == "approved" and prompt.binds_window:
+                            self._grant = (lease, destination)
                         return prompt.answer
                     self._changed.wait(min(0.1, max(0, prompt.deadline - elapsed_clock())))
             finally:
@@ -89,9 +102,16 @@ class SshApprovals:
                 shown.answer = "approved" if allow else "denied"
                 self._changed.notify_all()
 
+    def active_destination(self):
+        with self._changed:
+            if self._grant and self._window.lease() == self._grant[0]:
+                return self._grant[1]
+            return None
+
     def close(self):
         with self._changed:
             self._closed = True
+            self._grant = None
             self._changed.notify_all()
 
 
@@ -146,8 +166,9 @@ def show_menu(window, token, address, audit, recent, approvals):
                 height, width = screen.getmaxyx()
                 width = max(1, width - 1)
                 lines = []
-                for item in ("SSH-запит", prompt.destination, prompt.command,
-                             "[7] Дозволити один раз", "[0] Відхилити"):
+                allow = ("[7] Діагностика цього VPS до кінця YOLO"
+                         if prompt.binds_window else "[7] Дозволити один раз")
+                for item in ("SSH-запит", prompt.destination, prompt.command, allow, "[0] Відхилити"):
                     lines.extend(textwrap.wrap(item, width, break_on_hyphens=False))
                 can_approve = len(lines) <= height and width > 1
                 if not can_approve:
@@ -155,7 +176,8 @@ def show_menu(window, token, address, audit, recent, approvals):
             elif menu.page == "confirm":
                 end = datetime.now() + timedelta(minutes=30)
                 lines += [f"Дозволити діагностику до {end:%H:%M}?",
-                          "Доступ: Wi-Fi та пам’ять телефону.",
+                          "Wi-Fi, пам’ять і діагностика VPS.",
+                          "Перший VPS підтверди один раз.",
                           "[2] Так, увімкнути", "[0] Скасувати"]
             elif menu.page == "log":
                 lines += ["[0] Назад", "Журнал (останні події згори)", *reversed(recent())]
@@ -165,6 +187,9 @@ def show_menu(window, token, address, audit, recent, approvals):
                 lines += [token[i:i + width] for i in range(0, len(token), width)]
             else:
                 toggle = "Вимкнути зараз" if left else "Увімкнути YOLO на 30 хвилин"
+                active = approvals.active_destination()
+                if active:
+                    lines += [f"VPS: {active}"]
                 lines += [f"[1] {toggle}", "[2] Журнал", "[3] Показати API-токен", "Ctrl+C  Зупинити сервер"]
             try:
                 if prompt is not last_prompt:
