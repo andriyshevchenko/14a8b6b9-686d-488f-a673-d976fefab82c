@@ -1,5 +1,4 @@
-import base64
-import hmac
+import shutil
 import http.client
 import json
 import os
@@ -17,7 +16,7 @@ import android_console
 import process_output
 import server2 as server
 import server2_android
-from vps_selection import VpsSelection
+import vps_ssh
 import windows_diagnostics
 
 
@@ -47,17 +46,6 @@ class InputTests(unittest.TestCase):
         req = server.parse_command_payload(b'{"mode":"vps","cmd":"uptime","timeout":1.5}', True)
         self.assertEqual(req.timeout, 1.5)
 
-    def test_configured_ssh_identity(self):
-        with patch.dict(os.environ, {"VPS_USER": "operator", "VPS_HOST": "box"}), \
-                patch.object(server, "ALLOWED_VPS_HOSTS", {"backup"}):
-            self.assertEqual(server.resolve_ssh_target(), "operator@box")
-            self.assertEqual(server.resolve_ssh_target("backup"), "operator@backup")
-            for bad in ("owner@box", "third"):
-                with self.assertRaises(PermissionError):
-                    server.resolve_ssh_target(bad)
-            with self.assertRaises(ValueError):
-                server.resolve_ssh_target("bad..host")
-
     def test_windows_catalog_and_trusted_binary(self):
         with patch.object(server, "IS_ANDROID", False), patch.object(os, "name", "nt"):
             self.assertTrue(server.allowed("laptop", "Get-Volume"))
@@ -72,79 +60,57 @@ class InputTests(unittest.TestCase):
         self.assertTrue(server.token_matches("correct", "correct"))
 
 
-class VpsSelectionTests(unittest.TestCase):
-    def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.home = Path(tmp.name)
-        self.selection = VpsSelection("root", self.home)
-        self.selection.known_hosts.parent.mkdir()
-        for setting in (patch.object(server, "VPS_SELECTION", self.selection),
-                        patch.object(server, "ALLOWED_VPS_HOSTS", set()),
-                        patch.dict(os.environ, {"VPS_HOST": "", "VPS_USER": "root"})):
-            setting.start()
-            self.addCleanup(setting.stop)
+class VpsRequestTests(unittest.TestCase):
+    def test_target_is_supplied_by_caller(self):
+        with patch.dict(os.environ, {"VPS_USER": "operator", "VPS_HOST": "old.test"}):
+            self.assertEqual(vps_ssh.target("one.test"), "operator@one.test")
+            self.assertEqual(vps_ssh.target("alice@two.test"), "alice@two.test")
+            self.assertEqual(vps_ssh.target("bob@[2001:db8::1]"), "bob@2001:db8::1")
+            for bad in (None, "", "-V", "a..b", "x@@box", "ssh://box", "box:123", "a b"):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    vps_ssh.target(bad)
 
-    def test_choose_once_then_restart_without_target(self):
-        self.selection.known_hosts.write_text(
-            "example.test ssh-ed25519 key\nexample.test ssh-rsa key\n"
-            "@revoked other.test ssh-ed25519 key\n", encoding="ascii")
-        menu = android_console.Menu(server.WINDOW, lambda _: None, self.selection)
-        self.assertFalse(server.is_vps_configured())
-        menu.press(ord("4"))
-        self.assertEqual(menu.hosts, ["example.test"])
-        self.assertFalse(server.is_vps_configured())
-        menu.press(ord("2"))
-        self.assertEqual(server.resolve_ssh_target(), "root@example.test")
-        with patch.object(server, "VPS_SELECTION", VpsSelection("root", self.home)):
-            self.assertTrue(server.is_vps_configured())
-            self.assertEqual(server.resolve_ssh_target(), "root@example.test")
-        for target in ("other.test", "nobody@example.test"):
-            with self.assertRaises(PermissionError):
-                server.resolve_ssh_target(target)
-        menu.press(ord("4"))
-        menu.press(ord("9"))
-        self.assertFalse(server.is_vps_configured())
-        self.assertEqual(VpsSelection("root", self.home).selected, "")
+    def test_no_personal_identity_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(Path, "home", return_value=Path(tmp)):
+            with self.assertRaisesRegex(ValueError, "public key"):
+                vps_ssh.ssh_argv("alice@box.test", "id")
+            key = vps_ssh.identity()
+            key.parent.mkdir(parents=True)
+            key.touch()
+            with self.assertRaisesRegex(ValueError, "not trusted"):
+                vps_ssh.ssh_argv("alice@box.test", "id")
+            known = Path(tmp) / ".ssh/known_hosts"
+            known.parent.mkdir()
+            known.touch()
+            with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)):
+                argv = vps_ssh.ssh_argv("alice@box.test", "uname -r")
+            self.assertEqual(argv[-2:], ["alice@box.test", "uname -r"])
+            self.assertEqual(argv[argv.index("-i") + 1], str(key))
+            for option in ("IdentityAgent=none", "IdentityFile=none", "IdentitiesOnly=yes",
+                           "StrictHostKeyChecking=yes", "UpdateHostKeys=no"):
+                self.assertIn(option, argv)
+            with self.assertRaisesRegex(ValueError, "Unknown VPS diagnostic"):
+                vps_ssh.ssh_argv("alice@box.test", "anything-else")
 
-    def test_hashed_hint_only_proposes_a_matching_known_host(self):
-        host = "box.test"
-        salt = b"example salt for ssh"
-        tag = hmac.digest(salt, host.encode(), "sha1")
-        hashed = "|1|" + base64.b64encode(salt).decode() + "|" + base64.b64encode(tag).decode()
-        self.selection.known_hosts.write_text(f"{hashed} ssh-ed25519 key\n", encoding="ascii")
-        self.assertEqual(self.selection.candidates(), [])
-        for target in ("unknown.test", host):
-            with self.assertRaises(PermissionError):
-                server.resolve_ssh_target(target)
-        self.assertEqual(self.selection.candidates(), [host])
-        self.assertFalse(server.is_vps_configured())
-        with self.assertRaises(ValueError):
-            self.selection.choose("unknown.test")
-        self.selection.choose(host)
-        self.assertEqual(server.resolve_ssh_target(), "root@box.test")
-
-    def test_environment_takes_priority_over_saved_selection(self):
-        self.selection.selected = "saved.test"
-        with patch.dict(os.environ, {"VPS_HOST": "configured.test"}):
-            self.assertEqual(server.resolve_ssh_target(), "root@configured.test")
-            with self.assertRaises(PermissionError):
-                server.resolve_ssh_target("saved.test")
-        with patch.object(server, "ALLOWED_VPS_HOSTS", {"only.test"}):
-            self.assertEqual(server.resolve_ssh_target(), "root@only.test")
-
-    def test_menu_selects_one_of_multiple_and_rechecks_at_confirmation(self):
-        self.selection.known_hosts.write_text("a.test ssh-rsa key\nb.test ssh-rsa key\n", encoding="ascii")
-        menu = android_console.Menu(server.WINDOW, lambda _: None, self.selection)
-        menu.press(ord("4"))
-        menu.press(ord("6"))
-        self.selection.known_hosts.write_text("a.test ssh-rsa key\n", encoding="ascii")
-        menu.press(ord("2"))
-        self.assertTrue(menu.error)
-        self.assertFalse(server.is_vps_configured())
-        menu.press(ord("4"))
-        menu.press(ord("2"))
-        self.assertEqual(server.resolve_ssh_target(), "root@a.test")
+    @unittest.skipUnless(os.name == "posix" and shutil.which("ssh-keygen"), "Unix OpenSSH tools")
+    def test_restricted_key_can_be_reused(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(Path, "home", return_value=Path(tmp)):
+            line = vps_ssh.authorized_key()
+            self.assertEqual(line, vps_ssh.authorized_key())
+            self.assertTrue(line.startswith('restrict,command="'))
+            command, key = line[len('restrict,command="'):].split('" ssh-ed25519 ', 1)
+            command = command.replace(chr(92) + '"', '"')
+            env = dict(os.environ, SSH_ORIGINAL_COMMAND="uname -r")
+            output = subprocess.check_output(["sh", "-c", command], env=env)
+            self.assertEqual(output, subprocess.check_output(["uname", "-r"]))
+            env["SSH_ORIGINAL_COMMAND"] = "anything-else"
+            self.assertEqual(subprocess.run(["sh", "-c", command], env=env).returncode, 126)
+            known = Path(tmp) / ".ssh/known_hosts"
+            known.parent.mkdir()
+            known.write_text("box.test ssh-ed25519 " + key + "\n", encoding="ascii")
+            self.assertEqual(vps_ssh.ssh_argv("box.test", "hostname")[-1], "hostname")
+            with self.assertRaisesRegex(ValueError, "not trusted"):
+                vps_ssh.ssh_argv("other.test", "hostname")
 
 
 class MenuTests(unittest.TestCase):
@@ -340,6 +306,21 @@ class HttpTests(unittest.TestCase):
         for method in ("GET", "POST", "DELETE"):
             self.assertEqual(self.request(method, "/admin/yolo")[0], 404)
         self.assertFalse(server.remaining())
+
+    def test_vps_target_is_per_request_for_ask_and_jobs(self):
+        for route, host in (("/ask", "first.test"), ("/jobs", "second.test")):
+            with patch.object(server, "run_action", return_value={"ok": True}) as run:
+                payload = {"mode": "vps", "cmd": "uname -r", "target": "ops@" + host}
+                status, result = self.request("POST", route, json.dumps(payload))
+                if route == "/jobs":
+                    self.assertEqual(status, 202)
+                    result = self.wait_done(result["job_id"])
+                else:
+                    self.assertEqual(status, 200)
+                self.assertEqual(result["target"], payload["target"])
+                run.assert_called_once()
+            del payload["target"]
+            self.assertEqual(self.request("POST", route, json.dumps(payload))[0], 400)
 
     def test_live_menu_permission_changes(self):
         menu = android_console.Menu(server.WINDOW, lambda message: None)

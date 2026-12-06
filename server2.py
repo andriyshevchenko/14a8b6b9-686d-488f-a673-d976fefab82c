@@ -21,7 +21,7 @@ import android_diagnostics
 import windows_diagnostics
 from android_console import LocalWindow
 from process_output import collect
-from vps_selection import USER_PATTERN, VpsSelection, valid_host
+import vps_ssh
 
 
 
@@ -61,27 +61,13 @@ MAX_CONCURRENT_COMMANDS = 4
 MAX_STORED_JOBS = 50
 COMMAND_SLOTS = threading.BoundedSemaphore(MAX_CONCURRENT_COMMANDS)
 _JOB_ID_PATTERN = re.compile(r"[a-f0-9]{12}")
-ALLOWED_VPS_HOSTS = {h.strip() for h in os.environ.get("ALLOWED_VPS_HOSTS", "").split(",") if h.strip()}
 IS_ANDROID = sys.platform == "android" or hasattr(sys, "getandroidapilevel") or (
     os.name == "posix" and bool(os.environ.get("TERMUX_VERSION") or
                                 "/com.termux/" in os.environ.get("PREFIX", ""))
 )
-def termux_vps_selection():
-    user = os.environ.get("VPS_USER", "root").strip()
-    if (IS_ANDROID and not os.environ.get("VPS_HOST", "").strip()
-            and not ALLOWED_VPS_HOSTS and USER_PATTERN.fullmatch(user)):
-        return VpsSelection(user)
-    return None
-
-
-VPS_SELECTION = termux_vps_selection()
 WINDOW = LocalWindow()
 _LOG = deque(maxlen=80)
 _LOG_LOCK = threading.Lock()
-VPS_COMMANDS = frozenset({
-    "hostname", "whoami", "id", "uptime", "df -h", "df -Th /var", "free -h",
-    "cat /var/run/reboot-required", "uname -a",
-})
 
 
 def token_matches(candidate, expected):
@@ -125,7 +111,7 @@ def allowed(mode, cmd, stdin=None):
     if stdin is not None:
         return False
     if mode == "vps":
-        return cmd.strip(" ") in VPS_COMMANDS
+        return cmd.strip(" ") in vps_ssh.COMMANDS
     return mode in local_modes() and cmd.strip(" ") in local_catalog()
 
 
@@ -136,46 +122,6 @@ class CommandRequest:
     stdin: str | None = None
     target: str | None = None
     timeout: float = COMMAND_TIMEOUT_SECONDS
-
-
-def resolve_ssh_target(target_override=None):
-    default_user = os.environ.get("VPS_USER", "root").strip()
-    default_host = os.environ.get("VPS_HOST", "").strip()
-    if not default_host:
-        if len(ALLOWED_VPS_HOSTS) == 1:
-            default_host = next(iter(ALLOWED_VPS_HOSTS))
-        elif VPS_SELECTION and VPS_SELECTION.user == default_user and not ALLOWED_VPS_HOSTS:
-            default_host = VPS_SELECTION.selected
-    user, host = default_user, default_host
-    if target_override is not None:
-        raw = target_override.strip()
-        if "@" in raw:
-            user, host = raw.split("@", 1)
-        else:
-            host = raw
-
-    if not valid_host(host):
-        raise ValueError("Invalid VPS host/IP (set VPS_HOST or pass valid target)")
-    if not USER_PATTERN.fullmatch(user):
-        raise ValueError("Invalid VPS username")
-    if user != default_user:
-        raise PermissionError("SSH user must match VPS_USER")
-    if host != default_host and host not in ALLOWED_VPS_HOSTS:
-        if VPS_SELECTION and not default_host and not ALLOWED_VPS_HOSTS:
-            VPS_SELECTION.note_host(host)
-            raise PermissionError("Select the known SSH host in the local Termux menu (4)")
-        raise PermissionError(
-            f"Target host '{host}' is not in ALLOWED_VPS_HOSTS"
-        )
-    return f"{user}@{host}"
-
-
-def is_vps_configured():
-    try:
-        resolve_ssh_target()
-        return True
-    except ValueError:
-        return False
 
 
 def parse_command_payload(raw_body, allow_timeout=False):
@@ -307,11 +253,9 @@ def _run_action(mode, cmd, target, timeout_seconds, stdin_data, proc_holder, lea
         return {"ok": False, "error": "Cancelled before start"}
     if mode == "vps":
         try:
-            destination = resolve_ssh_target(target)
-        except (ValueError, PermissionError) as exc:
+            argv = vps_ssh.ssh_argv(target, command)
+        except (ValueError, OSError, subprocess.SubprocessError) as exc:
             return {"ok": False, "error": str(exc), "spawn_failed": True}
-        argv = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
-                "-o", "StrictHostKeyChecking=yes", destination, command]
     else:
         argv = local_catalog().get(command)
         if argv is None:
@@ -549,13 +493,13 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     def build_skill_doc(self):
         local = ", ".join(sorted(local_catalog()))
-        remote = ", ".join(sorted(VPS_COMMANDS))
+        remote = ", ".join(sorted(vps_ssh.COMMANDS))
         return (
             "# Diagnostics API\n\n## Endpoints\n"
             "GET /health is public. Other endpoints require X-Token.\n"
             "POST /ask runs a diagnostic. POST /jobs accepts an optional timeout.\n"
             "GET /jobs lists jobs. GET or DELETE /jobs/<id> inspects or cancels one.\n"
-            "Payload fields: mode, cmd, and optional target (VPS only).\n"
+            "Payload fields: mode and cmd. For vps, also send target (user@host or host).\n"
             f"Local modes: {', '.join(sorted(local_modes()))}. Local commands: {local}.\n"
             f"VPS mode: vps. VPS commands: {remote}.\n"
         )
@@ -567,7 +511,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                 {
                     "ok": True,
                     "status": "alive",
-                    "vps_configured": is_vps_configured(),
+                    "vps_configured": vps_ssh.identity().is_file(),
                     "yolo_active": bool(remaining()),
                 },
             )
@@ -634,11 +578,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         resolved_target = None
         if req.mode == "vps":
             try:
-                resolved_target = resolve_ssh_target(req.target)
-            except PermissionError as exc:
-                audit("SSH target rejected")
-                self.send_json(403, {"ok": False, "error": str(exc)})
-                return
+                resolved_target = vps_ssh.target(req.target)
             except ValueError as exc:
                 self.send_json(400, {"ok": False, "error": str(exc)})
                 return
@@ -700,7 +640,7 @@ def main():
             worker = threading.Thread(target=server.serve_forever, daemon=True)
             worker.start()
             try:
-                show_menu(WINDOW, SECRET_TOKEN, address, audit, recent_events, VPS_SELECTION)
+                show_menu(WINDOW, SECRET_TOKEN, address, audit, recent_events)
             except KeyboardInterrupt:
                 pass
             finally:
